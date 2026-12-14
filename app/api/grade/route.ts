@@ -6,6 +6,8 @@ import {
   GradeRequestSchema,
   StudentResponseSchema,
   TeacherAnswerSchema,
+  type StudentResponse,
+  type TeacherAnswer,
 } from "@/lib/types";
 
 type AiProvider = "groq" | "gemini";
@@ -16,31 +18,54 @@ const GEMINI_FALLBACK_CHAIN = [
   "gemini-3.5-flash-lite",
 ] as const;
 
-// Active vision model on Groq free tier (supports up to 3 images per request)
 const GROQ_VISION_MODELS = ["qwen/qwen3.8-27b"] as const;
-
+const GROQ_MAX_IMAGES_PER_REQUEST = 3;
 const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
-const CombinedExtractionSchema = z.object({
+const TeacherExtractionSchema = z.object({
   answers: z.array(TeacherAnswerSchema),
+});
+
+const StudentExtractionSchema = z.object({
   responses: z.array(StudentResponseSchema),
 });
 
-const geminiResponseSchema: Schema = {
+const GroqStudentNoCoordsItemSchema = z.object({
+  pageIndex: z.number().int().min(0),
+  questionNumber: z.number().int().positive(),
+  selectedOption: z.string().nullable(),
+  status: z.enum(["answered", "unanswered", "ambiguous"]),
+});
+
+const GroqStudentNoCoordsSchema = z.object({
+  responses: z.array(GroqStudentNoCoordsItemSchema),
+});
+
+const GroqStudentWithCoordsItemSchema = GroqStudentNoCoordsItemSchema.extend({
+  ymin: z.number(),
+  xmin: z.number(),
+  ymax: z.number(),
+  xmax: z.number(),
+});
+
+const GroqStudentWithCoordsSchema = z.object({
+  responses: z.array(GroqStudentWithCoordsItemSchema),
+});
+
+const geminiTeacherSchema: Schema = {
   type: Type.OBJECT,
-  description:
-    "Extracted teacher answer key entries and student MCQ responses.",
+  description: "Extracted answer key entries from the Teacher Answer Key.",
   properties: {
     answers: {
       type: Type.ARRAY,
-      description: "List of question numbers and their marked correct option.",
+      description: "Every numbered question and its marked correct option.",
       items: {
         type: Type.OBJECT,
         properties: {
           questionNumber: {
             type: Type.INTEGER,
-            description: "1-based question number as printed on the sheet.",
+            description: "Exact printed 1-based question number on the sheet.",
           },
           correctOption: {
             type: Type.STRING,
@@ -51,25 +76,33 @@ const geminiResponseSchema: Schema = {
             type: Type.STRING,
             enum: ["high", "low"],
             description:
-              "high if the tick, circle, or mark is clear; low if faint or uncertain.",
+              "high if the mark is clear; low if faint, smudged, or uncertain.",
           },
         },
         required: ["questionNumber", "correctOption", "confidence"],
       },
     },
+  },
+  required: ["answers"],
+};
+
+const geminiStudentSchema: Schema = {
+  type: Type.OBJECT,
+  description: "Extracted student responses and bounding boxes.",
+  properties: {
     responses: {
       type: Type.ARRAY,
-      description: "Every question row observed across the student sheet pages.",
+      description: "Every question row observed on the Student Answer Sheet.",
       items: {
         type: Type.OBJECT,
         properties: {
           pageIndex: {
             type: Type.INTEGER,
-            description: "0-based page index corresponding to the labeled page.",
+            description: "0-based page index where this question appears.",
           },
           questionNumber: {
             type: Type.INTEGER,
-            description: "1-based question number as printed on the sheet.",
+            description: "Exact printed 1-based question number on the sheet.",
           },
           selectedOption: {
             type: Type.STRING,
@@ -81,12 +114,12 @@ const geminiResponseSchema: Schema = {
             type: Type.STRING,
             enum: ["answered", "unanswered", "ambiguous"],
             description:
-              "answered if exactly one option is marked; unanswered if no option is marked; ambiguous if multiple options are marked, crossed out, or overwritten.",
+              "answered if exactly one option is marked; unanswered if no option is marked; ambiguous if multiple options are marked or overwritten.",
           },
           box_2d: {
             type: Type.ARRAY,
             description:
-              "Normalized [ymin, xmin, ymax, xmax] bounding box (0 to 1000) tightly enclosing the student's marked option on that page, or the question row if unanswered.",
+              "Normalized [ymin, xmin, ymax, xmax] bounding box (0..1000) tightly enclosing the student's marked option on that page, or the question row's option area if unanswered/ambiguous.",
             items: {
               type: Type.INTEGER,
             },
@@ -102,11 +135,11 @@ const geminiResponseSchema: Schema = {
       },
     },
   },
-  required: ["answers", "responses"],
+  required: ["responses"],
 };
 
-const groqResponseJsonSchema = {
-  name: "snapgrade_extraction",
+const groqTeacherJsonSchema = {
+  name: "snapgrade_teacher_key",
   strict: true,
   schema: {
     type: "object",
@@ -125,6 +158,18 @@ const groqResponseJsonSchema = {
           required: ["questionNumber", "correctOption", "confidence"],
         },
       },
+    },
+    required: ["answers"],
+  },
+};
+
+const groqStudentNoCoordsJsonSchema = {
+  name: "snapgrade_student_answers",
+  strict: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
       responses: {
         type: "array",
         items: {
@@ -138,22 +183,59 @@ const groqResponseJsonSchema = {
               type: "string",
               enum: ["answered", "unanswered", "ambiguous"],
             },
-            box_2d: {
-              type: "array",
-              items: { type: "integer" },
-            },
           },
           required: [
             "pageIndex",
             "questionNumber",
             "selectedOption",
             "status",
-            "box_2d",
           ],
         },
       },
     },
-    required: ["answers", "responses"],
+    required: ["responses"],
+  },
+};
+
+const groqStudentWithCoordsJsonSchema = {
+  name: "snapgrade_student_responses",
+  strict: true,
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      responses: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            pageIndex: { type: "integer" },
+            questionNumber: { type: "integer" },
+            selectedOption: { type: ["string", "null"] },
+            status: {
+              type: "string",
+              enum: ["answered", "unanswered", "ambiguous"],
+            },
+            ymin: { type: "integer" },
+            xmin: { type: "integer" },
+            ymax: { type: "integer" },
+            xmax: { type: "integer" },
+          },
+          required: [
+            "pageIndex",
+            "questionNumber",
+            "selectedOption",
+            "status",
+            "ymin",
+            "xmin",
+            "ymax",
+            "xmax",
+          ],
+        },
+      },
+    },
+    required: ["responses"],
   },
 };
 
@@ -189,14 +271,21 @@ function validateAndNormalizeImageDataUrl(
   };
 }
 
-function buildGeminiParts(images: string[], roleLabel: string): Part[] {
+function buildGeminiParts(
+  images: string[],
+  roleLabel: string,
+  pageOffset = 0
+): Part[] {
   const parts: Part[] = [];
   images.forEach((img, index) => {
+    const globalIndex = pageOffset + index;
     const { mimeType, data } = validateAndNormalizeImageDataUrl(
       img,
-      `${roleLabel} page ${index + 1}`
+      `${roleLabel} page ${globalIndex + 1}`
     );
-    parts.push({ text: `${roleLabel} — Page ${index} (pageIndex=${index}):` });
+    parts.push({
+      text: `${roleLabel} — Page ${globalIndex} (pageIndex=${globalIndex}):`,
+    });
     parts.push({ inlineData: { mimeType, data } });
   });
   return parts;
@@ -206,16 +295,21 @@ type GroqContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-function buildGrokParts(images: string[], roleLabel: string): GroqContentPart[] {
+function buildGroqParts(
+  images: string[],
+  roleLabel: string,
+  pageOffset = 0
+): GroqContentPart[] {
   const parts: GroqContentPart[] = [];
   images.forEach((img, index) => {
+    const globalIndex = pageOffset + index;
     const { normalizedUrl } = validateAndNormalizeImageDataUrl(
       img,
-      `${roleLabel} page ${index + 1}`
+      `${roleLabel} page ${globalIndex + 1}`
     );
     parts.push({
       type: "text",
-      text: `${roleLabel} — Page ${index} (pageIndex=${index}):`,
+      text: `${roleLabel} — Page ${globalIndex} (pageIndex=${globalIndex}):`,
     });
     parts.push({
       type: "image_url",
@@ -225,8 +319,59 @@ function buildGrokParts(images: string[], roleLabel: string): GroqContentPart[] 
   return parts;
 }
 
+function buildTeacherPrompt(): string {
+  return [
+    "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Teacher Answer Key.",
+    "Pages may be uploaded in ANY or RANDOM order; always read the exact printed questionNumber on the sheet.",
+    "Inspect every question carefully from top to bottom. For every checkmark/tick (✓), look at the bottom V-vertex/base of the tick (not the upper upward-slanting tail) to identify which exact option letter (A, B, C, D, or E) is marked.",
+    "Also recognize circles, filled bubbles, or underlines as the marked correctOption.",
+    "Return questionNumber, uppercase correctOption ('A'..'E'), and confidence ('high'|'low'), sorted ascending by questionNumber.",
+  ].join(" ");
+}
+
+function buildStudentPrompt(
+  expectedQuestionNumbers: number[],
+  coordMode: "none" | "named" | "box2d"
+): string {
+  const lines = [
+    "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Student Answer Sheet.",
+    `Extract an entry for EVERY expected question number shown on these pages: [${expectedQuestionNumbers.join(", ")}].`,
+    "Pages may be uploaded in ANY or RANDOM order; never renumber sequentially—always use the exact printed questionNumber and the 0-based pageIndex label.",
+    "For every checkmark/tick (✓), look at the bottom V-vertex/base of the tick (not the upper upward-slanting tail) so you identify the exact marked option line (A, B, C, D, or E).",
+    "Set status='answered' and selectedOption='A'..'E' if exactly 1 option is marked; status='unanswered' and selectedOption=null if NO option is marked; status='ambiguous' and selectedOption=null if multiple options are marked or overwritten.",
+  ];
+
+  if (coordMode === "named") {
+    lines.push(
+      "Also output integer 0..1000 ymin, xmin, ymax, xmax tightly bounding the marked option line (or the option choices area if unanswered/ambiguous)."
+    );
+  } else if (coordMode === "box2d") {
+    lines.push(
+      "Also output box_2d [ymin, xmin, ymax, xmax] (0..1000) tightly bounding the marked option line (or the option choices area if unanswered/ambiguous)."
+    );
+  }
+
+  lines.push("Return responses sorted ascending by questionNumber.");
+  return lines.join(" ");
+}
+
 function isRetryableModelError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const baseMsg = err instanceof Error ? err.message : String(err);
+  const causeMsg =
+    err instanceof Error && err.cause
+      ? err.cause instanceof Error
+        ? err.cause.message
+        : String(err.cause)
+      : "";
+  const msg = `${baseMsg} ${causeMsg}`.toLowerCase();
+
+  if (
+    msg.includes("output tokens per minute") ||
+    msg.includes("reduce max_tokens")
+  ) {
+    return false;
+  }
+
   return (
     msg.includes("503") ||
     msg.includes("502") ||
@@ -236,25 +381,43 @@ function isRetryableModelError(err: unknown): boolean {
     msg.includes("429") ||
     msg.includes("resource_exhausted") ||
     msg.includes("model_not_found") ||
-    msg.includes("does not exist")
+    msg.includes("does not exist") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("socket hang up")
   );
 }
-
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function generateWithGemini(
-  apiKey: string,
-  prompt: string,
-  teacherImages: string[],
-  studentImages: string[]
-): Promise<{ text: string; modelUsed: string }> {
-  const ai = new GoogleGenAI({ apiKey });
-  const parts: Part[] = [
-    { text: prompt },
-    ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
-    ...buildGeminiParts(studentImages, "Student Answer Sheet"),
-  ];
+function extractJsonText(raw: string): string {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const fencedMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(withoutThink);
+  return fencedMatch ? fencedMatch[1].trim() : withoutThink;
+}
 
+function getRetryDelayMs(err: unknown, attempt: number): number {
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = /try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)/i.exec(msg);
+  if (match) {
+    const val = Number(match[1]);
+    if (Number.isFinite(val)) {
+      const ms = match[2].toLowerCase() === "s" ? val * 1000 : val;
+      if (ms > 0 && ms <= 25000) {
+        return Math.ceil(ms) + 300;
+      }
+    }
+  }
+  return 1000 + Math.floor(Math.random() * 500) * (attempt + 1);
+}
+
+async function callGeminiStructured<T>(
+  apiKey: string,
+  parts: Part[],
+  responseSchema: Schema,
+  zodSchema: z.ZodType<T>
+): Promise<{ data: T; modelUsed: string }> {
+  const ai = new GoogleGenAI({ apiKey });
   const customModel = process.env.GEMINI_MODEL?.trim();
   const models = customModel
     ? [customModel, ...GEMINI_FALLBACK_CHAIN.filter((m) => m !== customModel)]
@@ -270,14 +433,23 @@ async function generateWithGemini(
           config: {
             temperature: 0,
             responseMimeType: "application/json",
-            responseSchema: geminiResponseSchema,
+            responseSchema,
           },
         });
 
         if (!response.text) {
           throw new Error(`Empty response returned by ${model}`);
         }
-        return { text: response.text, modelUsed: model };
+
+        const parsed = JSON.parse(extractJsonText(response.text));
+        const validated = zodSchema.safeParse(parsed);
+        if (!validated.success) {
+          throw new Error(
+            `Invalid JSON structure from ${model}: ${validated.error.issues[0]?.message ?? "schema mismatch"}`
+          );
+        }
+
+        return { data: validated.data, modelUsed: model };
       } catch (err) {
         lastError = err;
         if (!isRetryableModelError(err)) {
@@ -291,24 +463,13 @@ async function generateWithGemini(
   throw lastError;
 }
 
-async function generateWithGroq(
+async function callGroqStructured<T>(
   apiKey: string,
-  prompt: string,
-  teacherImages: string[],
-  studentImages: string[]
-): Promise<{ text: string; modelUsed: string }> {
-  if (teacherImages.length + studentImages.length > 3) {
-    throw new Error(
-      "INVALID_IMAGE:Groq vision supports a maximum of 3 images combined per request. Upload 1 teacher page and up to 2 student pages."
-    );
-  }
-
-  const content: GroqContentPart[] = [
-    { type: "text", text: prompt },
-    ...buildGrokParts(teacherImages, "Teacher Answer Key"),
-    ...buildGrokParts(studentImages, "Student Answer Sheet"),
-  ];
-
+  content: GroqContentPart[],
+  jsonSchema: { name: string; strict: boolean; schema: Record<string, unknown> },
+  zodSchema: z.ZodType<T>,
+  maxCompletionTokens: number
+): Promise<{ data: T; modelUsed: string }> {
   const customModel = process.env.GROQ_MODEL?.trim();
   const models = customModel
     ? [customModel, ...GROQ_VISION_MODELS.filter((m) => m !== customModel)]
@@ -317,23 +478,50 @@ async function generateWithGroq(
   let lastError: unknown;
   for (const model of models) {
     for (let attempt = 0; attempt < 2; attempt++) {
+      const supportsReasoning = model.toLowerCase().includes("qwen");
       try {
-        const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        const requestBody: Record<string, unknown> = {
+          model,
+          temperature: 0,
+          max_completion_tokens: maxCompletionTokens,
+          messages: [{ role: "user", content }],
+          response_format: {
+            type: "json_schema",
+            json_schema: jsonSchema,
+          },
+        };
+
+        if (supportsReasoning) {
+          requestBody.reasoning_effort = "none";
+          requestBody.reasoning_format = "hidden";
+        }
+
+        let res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({
-            model,
-            temperature: 0,
-            messages: [{ role: "user", content }],
-            response_format: {
-              type: "json_schema",
-              json_schema: groqResponseJsonSchema,
-            },
-          }),
+          body: JSON.stringify(requestBody),
         });
+
+        if (!res.ok && supportsReasoning && res.status === 400) {
+          const errText = await res.text().catch(() => "");
+          if (errText.toLowerCase().includes("reasoning")) {
+            delete requestBody.reasoning_effort;
+            delete requestBody.reasoning_format;
+            res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify(requestBody),
+            });
+          } else {
+            throw new Error(`Groq API 400: ${errText}`);
+          }
+        }
 
         if (!res.ok) {
           const errText = await res.text().catch(() => "");
@@ -343,25 +531,227 @@ async function generateWithGroq(
         }
 
         const json = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
+          choices?: Array<{
+            finish_reason?: string | null;
+            message?: { content?: string | null };
+          }>;
         };
-        const text = json.choices?.[0]?.message?.content;
+        const choice = json.choices?.[0];
+        const text = choice?.message?.content;
         if (!text) {
           throw new Error(`Empty response returned by ${model}`);
         }
-        return { text, modelUsed: model };
+
+        const cleanedText = extractJsonText(text);
+        const isTruncated = choice?.finish_reason === "length";
+
+        try {
+          const parsed = JSON.parse(cleanedText);
+          const validated = zodSchema.safeParse(parsed);
+          if (!validated.success) {
+            throw new Error(
+              `Invalid JSON structure from ${model}: ${validated.error.issues[0]?.message ?? "schema mismatch"}`
+            );
+          }
+          return { data: validated.data, modelUsed: model };
+        } catch (parseErr) {
+          if (isTruncated) {
+            throw new Error(
+              `Response from ${model} was truncated at ${maxCompletionTokens} tokens.`
+            );
+          }
+          throw parseErr;
+        }
       } catch (err) {
         lastError = err;
-        console.error(`[GraderAI] Groq ${model} attempt ${attempt + 1} failed:`, err);
+        console.error(
+          `[SnapGrade] Groq ${model} attempt ${attempt + 1} failed:`,
+          err
+        );
         if (!isRetryableModelError(err)) {
           throw err;
         }
-        await sleep(500 + Math.floor(Math.random() * 500) * (attempt + 1));
+        await sleep(getRetryDelayMs(err, attempt));
       }
     }
   }
 
   throw lastError;
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function extractWithGemini(
+  apiKey: string,
+  teacherImages: string[],
+  studentImages: string[]
+): Promise<{
+  answers: TeacherAnswer[];
+  responses: StudentResponse[];
+  modelUsed: string;
+}> {
+  const teacherResult = await callGeminiStructured(
+    apiKey,
+    [
+      { text: buildTeacherPrompt() },
+      ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
+    ],
+    geminiTeacherSchema,
+    TeacherExtractionSchema
+  );
+
+  if (teacherResult.data.answers.length === 0) {
+    throw new Error("NO_TEACHER_ANSWERS");
+  }
+
+  const expectedNumbers = Array.from(
+    new Set(teacherResult.data.answers.map((a) => a.questionNumber))
+  ).sort((a, b) => a - b);
+
+  const studentResult = await callGeminiStructured(
+    apiKey,
+    [
+      { text: buildStudentPrompt(expectedNumbers, "box2d") },
+      ...buildGeminiParts(studentImages, "Student Answer Sheet"),
+    ],
+    geminiStudentSchema,
+    StudentExtractionSchema
+  );
+
+  return {
+    answers: teacherResult.data.answers,
+    responses: studentResult.data.responses,
+    modelUsed: studentResult.modelUsed,
+  };
+}
+
+async function extractWithGroq(
+  apiKey: string,
+  teacherImages: string[],
+  studentImages: string[],
+  hasOcrAnchors: boolean
+): Promise<{
+  answers: TeacherAnswer[];
+  responses: StudentResponse[];
+  modelUsed: string;
+}> {
+  // Call 1: Teacher Answer Key ONLY (compact schema -> ~140 tokens)
+  const teacherBatches = chunkArray(teacherImages, GROQ_MAX_IMAGES_PER_REQUEST);
+  const allTeacherAnswers: TeacherAnswer[] = [];
+  let modelUsed = "";
+
+  for (let b = 0; b < teacherBatches.length; b++) {
+    const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
+    const batchResult = await callGroqStructured(
+      apiKey,
+      [
+        { type: "text", text: buildTeacherPrompt() },
+        ...buildGroqParts(teacherBatches[b], "Teacher Answer Key", offset),
+      ],
+      groqTeacherJsonSchema,
+      TeacherExtractionSchema,
+      320
+    );
+    modelUsed = batchResult.modelUsed;
+    allTeacherAnswers.push(...batchResult.data.answers);
+  }
+
+  if (allTeacherAnswers.length === 0) {
+    throw new Error("NO_TEACHER_ANSWERS");
+  }
+
+  const expectedNumbers = Array.from(
+    new Set(allTeacherAnswers.map((a) => a.questionNumber))
+  ).sort((a, b) => a - b);
+
+  // Call 2: Student Answer Sheet ONLY
+  // When client OCR anchors are available, omit coordinate fields to maximize VLM accuracy & keep total OTPM << 1000
+  const studentBatches = chunkArray(studentImages, GROQ_MAX_IMAGES_PER_REQUEST);
+  const allStudentResponses: StudentResponse[] = [];
+
+  for (let b = 0; b < studentBatches.length; b++) {
+    const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
+
+    if (hasOcrAnchors) {
+      const maxTokens = Math.min(
+        560,
+        Math.max(300, Math.ceil(expectedNumbers.length / studentBatches.length) * 22 + 60)
+      );
+      const batchResult = await callGroqStructured(
+        apiKey,
+        [
+          { type: "text", text: buildStudentPrompt(expectedNumbers, "none") },
+          ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
+        ],
+        groqStudentNoCoordsJsonSchema,
+        GroqStudentNoCoordsSchema,
+        maxTokens
+      );
+      modelUsed = batchResult.modelUsed;
+
+      for (const item of batchResult.data.responses) {
+        const validPageIndex =
+          item.pageIndex >= offset &&
+            item.pageIndex < offset + studentBatches[b].length
+            ? item.pageIndex
+            : offset +
+            Math.max(0, Math.min(studentBatches[b].length - 1, item.pageIndex));
+
+        allStudentResponses.push({
+          pageIndex: validPageIndex,
+          questionNumber: item.questionNumber,
+          selectedOption: item.selectedOption,
+          status: item.status,
+          box_2d: [0, 0, 0, 0],
+        });
+      }
+    } else {
+      const maxTokens = Math.min(
+        780,
+        Math.max(450, Math.ceil(expectedNumbers.length / studentBatches.length) * 36 + 60)
+      );
+      const batchResult = await callGroqStructured(
+        apiKey,
+        [
+          { type: "text", text: buildStudentPrompt(expectedNumbers, "named") },
+          ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
+        ],
+        groqStudentWithCoordsJsonSchema,
+        GroqStudentWithCoordsSchema,
+        maxTokens
+      );
+      modelUsed = batchResult.modelUsed;
+
+      for (const item of batchResult.data.responses) {
+        const validPageIndex =
+          item.pageIndex >= offset &&
+            item.pageIndex < offset + studentBatches[b].length
+            ? item.pageIndex
+            : offset +
+            Math.max(0, Math.min(studentBatches[b].length - 1, item.pageIndex));
+
+        allStudentResponses.push({
+          pageIndex: validPageIndex,
+          questionNumber: item.questionNumber,
+          selectedOption: item.selectedOption,
+          status: item.status,
+          box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
+        });
+      }
+    }
+  }
+
+  return {
+    answers: allTeacherAnswers,
+    responses: allStudentResponses,
+    modelUsed,
+  };
 }
 
 function getErrorStatusAndMessage(
@@ -374,6 +764,15 @@ function getErrorStatusAndMessage(
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const providerName = provider === "groq" ? "Groq" : "Gemini";
+
+  if (rawMessage === "NO_TEACHER_ANSWERS") {
+    return {
+      status: 422,
+      code: "NO_TEACHER_ANSWERS",
+      message:
+        "No MCQ answer key entries could be detected on the Teacher Answer Key. Ensure the image is clear and legible.",
+    };
+  }
 
   if (rawMessage.startsWith("INVALID_IMAGE:")) {
     return {
@@ -406,7 +805,7 @@ function getErrorStatusAndMessage(
     return {
       status: 429,
       code: "RATE_LIMIT",
-      message: `${providerName} API rate limit reached (429). Please wait a few seconds and try again.`,
+      message: `${providerName} API rate limit reached (429). Please wait ~20 seconds and try again.`,
     };
   }
 
@@ -464,28 +863,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const { teacherImages, studentImages, marksPerQuestion } =
+    const { teacherImages, studentImages, marksPerQuestion, hasOcrAnchors } =
       parsedRequest.data;
 
-    const combinedPrompt = [
-      "You are an expert optical mark recognition (OMR) reader grading a multiple-choice exam.",
-      "You are given two sets of images: (1) Teacher Answer Key page(s), and (2) Student Answer Sheet page(s).",
-      "CRITICAL PAGE-ORDER RULE: Pages in either set may be uploaded in ANY or RANDOM order (for example, questions 11–20 on Page 0 and questions 1–10 on Page 1), and Teacher Key pages may be in a different order than Student Sheet pages. NEVER assume sequential numbering across pages. Always read the exact printed question number shown on each page for questionNumber.",
-      "TASK 1 — TEACHER ANSWER KEY ('answers'):",
-      "Inspect all Teacher Answer Key page(s). For every numbered question, read its exact printed questionNumber and identify whichever option (A, B, C, D, or E) has a tick, checkmark, circle, filled bubble, underline, or highlight indicating the correct answer. Return all detected answers sorted in ascending questionNumber order (e.g., 1 to 20).",
-      "TASK 2 — STUDENT ANSWER SHEET ('responses'):",
-      "Inspect all Student Answer Sheet page(s) for every question found in the Teacher Answer Key:",
-      "1) Set pageIndex to the exact 0-based page index within the Student Answer Sheet images where that printed questionNumber actually appears (e.g., if Q1–Q10 are on Student Page 1, their pageIndex is 1).",
-      "2) Set questionNumber to the exact printed question number on the student sheet.",
-      "3) Identify whichever option (A, B, C, D, E) the student marked with a tick, checkmark, circle, or filled bubble.",
-      "4) If exactly one option is marked, set status to 'answered' and selectedOption to that uppercase letter.",
-      "5) If no option is marked, set status to 'unanswered' and selectedOption to null.",
-      "6) If multiple options are marked, crossed out, or overwritten so intent is unclear, set status to 'ambiguous' and selectedOption to null.",
-      "7) Set box_2d to [ymin, xmin, ymax, xmax] in normalized 0..1000 coordinates tightly around the student's marked option box/letter on that pageIndex (or around the option choices on the question row if unanswered/ambiguous).",
-      "8) Return responses sorted in ascending questionNumber order.",
-    ].join(" ");
-
-    let rawJsonText: string;
+    let answers: TeacherAnswer[];
+    let responses: StudentResponse[];
     let modelUsed: string;
 
     if (provider === "groq") {
@@ -500,11 +882,11 @@ export async function POST(request: Request) {
           { status: 500 }
         );
       }
-      ({ text: rawJsonText, modelUsed } = await generateWithGroq(
+      ({ answers, responses, modelUsed } = await extractWithGroq(
         groqKey,
-        combinedPrompt,
         teacherImages,
-        studentImages
+        studentImages,
+        Boolean(hasOcrAnchors)
       ));
     } else {
       const geminiKey = process.env.GEMINI_API_KEY?.trim();
@@ -518,42 +900,16 @@ export async function POST(request: Request) {
           { status: 500 }
         );
       }
-      ({ text: rawJsonText, modelUsed } = await generateWithGemini(
+      ({ answers, responses, modelUsed } = await extractWithGemini(
         geminiKey,
-        combinedPrompt,
         teacherImages,
         studentImages
       ));
     }
 
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawJsonText);
-    } catch {
-      return NextResponse.json(
-        {
-          code: "INVALID_MODEL_JSON",
-          error: `Could not parse structured JSON from ${provider === "groq" ? "Grok" : "Gemini"} vision response.`,
-        },
-        { status: 502 }
-      );
-    }
-
-    const validated = CombinedExtractionSchema.safeParse(parsedJson);
-    if (!validated.success || validated.data.answers.length === 0) {
-      return NextResponse.json(
-        {
-          code: "NO_TEACHER_ANSWERS",
-          error:
-            "Could not extract valid MCQ entries from the uploaded sheets. Ensure both images are clear and legible.",
-        },
-        { status: 422 }
-      );
-    }
-
     const gradedPayload = gradeExam(
-      validated.data.answers,
-      validated.data.responses,
+      answers,
+      responses,
       marksPerQuestion,
       studentImages.length
     );

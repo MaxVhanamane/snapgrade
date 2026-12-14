@@ -31,6 +31,11 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { generateDemoSheets } from "@/lib/demo-sheets";
 import { recalculateGrading } from "@/lib/grader";
 import {
+  extractStudentAnchorsClient,
+  snapQuestionsToAnchors,
+  type QuestionAnchor,
+} from "@/lib/ocr-anchors";
+import {
   convertFileToPngDataUrls,
   isPdfFile,
   isSupportedUpload,
@@ -76,6 +81,7 @@ export default function HomePage() {
   const [stage, setStage] = useState<GradeStage>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [result, setResult] = useState<GradeResponsePayload | null>(null);
+  const [studentAnchors, setStudentAnchors] = useState<QuestionAnchor[]>([]);
   const [activeQuestionNumber, setActiveQuestionNumber] = useState<
     number | null
   >(null);
@@ -178,6 +184,7 @@ export default function HomePage() {
           setTeacherSheet(nextSheet);
         } else {
           setStudentSheet(nextSheet);
+          setStudentAnchors([]);
         }
         setResult(null);
         setActiveQuestionNumber(null);
@@ -233,6 +240,7 @@ export default function HomePage() {
         setTeacherSheet(nextSheet);
       } else {
         setStudentSheet(nextSheet);
+        setStudentAnchors([]);
       }
       setResult(null);
       setActiveQuestionNumber(null);
@@ -255,6 +263,7 @@ export default function HomePage() {
       fileName: demo.studentName,
       isPdf: false,
     });
+    setStudentAnchors([]);
     setResult(null);
     setActiveQuestionNumber(null);
     toast.success("Sample teacher key and student sheet loaded.");
@@ -300,6 +309,14 @@ export default function HomePage() {
     }, 1800);
 
     try {
+      let anchors: QuestionAnchor[] = [];
+      try {
+        anchors = await extractStudentAnchorsClient(studentSheet.images);
+      } catch (ocrErr) {
+        console.warn("[SnapGrade] Client OCR anchor extraction skipped:", ocrErr);
+      }
+      setStudentAnchors(anchors);
+
       const response = await fetch("/api/grade", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -307,25 +324,55 @@ export default function HomePage() {
           teacherImages: teacherSheet.images,
           studentImages: studentSheet.images,
           marksPerQuestion: validMarks,
+          hasOcrAnchors: anchors.length >= 2,
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
+      const rawText = await response.text();
+      let data: unknown = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      const errorField =
+        data && typeof data === "object" && "error" in data
+          ? (data as { error?: unknown }).error
+          : null;
+
+      if (!response.ok || !data || typeof data !== "object") {
         const msg =
-          typeof data?.error === "string"
-            ? data.error
-            : `Grading failed with status ${response.status}.`;
+          typeof errorField === "string"
+            ? errorField
+            : response.status === 413
+              ? "Uploaded images are too large. Try fewer pages or smaller photos."
+              : `Grading failed (HTTP ${response.status}). Please retry.`;
         setErrorMessage(msg);
         toast.error(msg);
         return;
       }
 
-      setResult(data as GradeResponsePayload);
+      const typedData = data as GradeResponsePayload & {
+        providerUsed?: string;
+        modelUsed?: string;
+      };
+      const snappedQuestions =
+        anchors.length > 0
+          ? snapQuestionsToAnchors(typedData.questions, anchors)
+          : typedData.questions;
+      setResult({
+        ...typedData,
+        questions: snappedQuestions,
+      });
       setActiveQuestionNumber(null);
       setMobileTab("sheet");
+      const viaLabel =
+        typedData.providerUsed && typedData.modelUsed
+          ? ` (${typedData.providerUsed}: ${typedData.modelUsed})`
+          : "";
       toast.success(
-        `Graded ${(data as GradeResponsePayload).summary.totalQuestions} questions: ${(data as GradeResponsePayload).summary.totalScore} / ${(data as GradeResponsePayload).summary.maxScore}`
+        `Graded ${typedData.summary.totalQuestions} questions: ${typedData.summary.totalScore} / ${typedData.summary.maxScore}${viaLabel}`
       );
     } catch (err) {
       const msg =
@@ -359,9 +406,13 @@ export default function HomePage() {
     });
 
     const recalculated = recalculateGrading(nextQuestions, validMarks);
+    const snapped =
+      studentAnchors.length > 0
+        ? snapQuestionsToAnchors(recalculated.questions, studentAnchors)
+        : recalculated.questions;
     setResult({
       ...result,
-      questions: recalculated.questions,
+      questions: snapped,
       summary: recalculated.summary,
       marksPerQuestion: validMarks,
     });
@@ -371,6 +422,7 @@ export default function HomePage() {
   const handleReset = () => {
     setTeacherSheet(null);
     setStudentSheet(null);
+    setStudentAnchors([]);
     setResult(null);
     setErrorMessage(null);
     setActiveQuestionNumber(null);

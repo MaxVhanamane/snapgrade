@@ -1,21 +1,47 @@
 "use client";
 
-const MAX_IMAGE_DIMENSION = 2200;
+const MAX_IMAGE_DIMENSION = 1600;
+const JPEG_QUALITY = 0.86;
 const MAX_PDF_PAGES = 10;
 
-async function fileImageToPngDataUrl(file: File): Promise<string> {
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () =>
-        reject(new Error(`Could not decode image "${file.name}".`));
-      el.src = objectUrl;
-    });
+async function fileImageToDataUrl(file: File): Promise<string> {
+  let bitmap: ImageBitmap | null = null;
+  let fallbackImg: HTMLImageElement | null = null;
+  let objectUrl: string | null = null;
 
-    const naturalW = img.naturalWidth || img.width;
-    const naturalH = img.naturalHeight || img.height;
+  try {
+    let naturalW = 0;
+    let naturalH = 0;
+
+    if (typeof createImageBitmap === "function") {
+      try {
+        bitmap = await createImageBitmap(file, {
+          imageOrientation: "from-image",
+        });
+        naturalW = bitmap.width;
+        naturalH = bitmap.height;
+      } catch {
+        bitmap = null;
+      }
+    }
+
+    if (!bitmap) {
+      objectUrl = URL.createObjectURL(file);
+      fallbackImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () =>
+          reject(
+            new Error(
+              `Could not decode image "${file.name}". If using HEIC/RAW, try JPG or PNG.`
+            )
+          );
+        el.src = objectUrl!;
+      });
+      naturalW = fallbackImg.naturalWidth || fallbackImg.width;
+      naturalH = fallbackImg.naturalHeight || fallbackImg.height;
+    }
+
     if (!naturalW || !naturalH) {
       throw new Error(`Image "${file.name}" has zero dimensions.`);
     }
@@ -36,14 +62,23 @@ async function fileImageToPngDataUrl(file: File): Promise<string> {
     }
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, targetW, targetH);
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-    return canvas.toDataURL("image/png");
+
+    if (bitmap) {
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    } else if (fallbackImg) {
+      ctx.drawImage(fallbackImg, 0, 0, targetW, targetH);
+    }
+
+    return canvas.toDataURL("image/jpeg", JPEG_QUALITY);
   } finally {
-    URL.revokeObjectURL(objectUrl);
+    bitmap?.close();
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
   }
 }
 
-async function pdfFileToPngDataUrls(file: File): Promise<string[]> {
+async function pdfFileToDataUrls(file: File): Promise<string[]> {
   const pdfjs = await import("pdfjs-dist");
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
@@ -77,7 +112,6 @@ async function pdfFileToPngDataUrls(file: File): Promise<string[]> {
       throw new Error("Could not initialize 2D canvas context for PDF rendering.");
     }
 
-    // Paint crisp white paper background before rendering PDF page
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -86,7 +120,7 @@ async function pdfFileToPngDataUrls(file: File): Promise<string[]> {
       viewport,
     }).promise;
 
-    pages.push(canvas.toDataURL("image/png"));
+    pages.push(canvas.toDataURL("image/jpeg", JPEG_QUALITY));
     page.cleanup();
   }
 
@@ -102,17 +136,23 @@ export function isPdfFile(file: File): boolean {
   );
 }
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i;
+
+export function isImageFile(file: File): boolean {
+  return file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+}
+
 export function isSupportedUpload(file: File): boolean {
-  return isPdfFile(file) || file.type.startsWith("image/");
+  return isPdfFile(file) || isImageFile(file);
 }
 
 export async function convertFileToPngDataUrls(file: File): Promise<string[]> {
   if (isPdfFile(file)) {
-    return pdfFileToPngDataUrls(file);
+    return pdfFileToDataUrls(file);
   }
-  if (file.type.startsWith("image/")) {
-    const png = await fileImageToPngDataUrl(file);
-    return [png];
+  if (isImageFile(file)) {
+    const imgDataUrl = await fileImageToDataUrl(file);
+    return [imgDataUrl];
   }
   throw new Error(
     `Unsupported file type "${file.type || file.name}". Upload a PNG/JPG/WEBP photo or PDF.`

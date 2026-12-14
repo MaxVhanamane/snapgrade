@@ -32,7 +32,7 @@ function drawRoundedRect(
   y: number,
   width: number,
   height: number,
-  radius: number
+  radius: number,
 ) {
   const r = Math.min(radius, width / 2, height / 2);
   ctx.beginPath();
@@ -47,15 +47,15 @@ function drawRoundedRect(
 function drawScoreStamp(
   ctx: CanvasRenderingContext2D,
   imgWidth: number,
-  summary: GradingSummary
+  summary: GradingSummary,
 ) {
   const scale = Math.max(0.65, imgWidth / 1100);
-  const pad = Math.round(18 * scale);
+  const pad = Math.round(12 * scale);
   const scoreText = `SCORE: ${summary.totalScore} / ${summary.maxScore} (${summary.percentage}%)`;
   const subText = `${summary.correctCount}✓  ${summary.wrongCount}✗  ${summary.unansweredCount} blank  ${summary.ambiguousCount} ambig`;
 
-  const mainFontSize = Math.round(23 * scale);
-  const subFontSize = Math.round(14 * scale);
+  const mainFontSize = Math.round(18 * scale);
+  const subFontSize = Math.round(12 * scale);
 
   ctx.save();
   ctx.font = `700 ${mainFontSize}px system-ui, -apple-system, sans-serif`;
@@ -65,39 +65,39 @@ function drawScoreStamp(
 
   const boxWidth = Math.min(
     imgWidth - pad * 2,
-    Math.ceil(Math.max(mainWidth, subWidth) + 38 * scale)
+    Math.ceil(Math.max(mainWidth, subWidth) + 30 * scale),
   );
-  const boxHeight = Math.round(74 * scale);
+  const boxHeight = Math.round(54 * scale);
   const x = Math.max(pad, imgWidth - boxWidth - pad);
   const y = pad;
 
   const accentColor = summary.percentage >= 50 ? "#16a34a" : "#dc2626";
   const bgTint =
     summary.percentage >= 50
-      ? "rgba(240, 253, 244, 0.96)"
-      : "rgba(254, 242, 242, 0.96)";
+      ? "rgba(240, 253, 244, 0.94)"
+      : "rgba(254, 242, 242, 0.94)";
 
-  ctx.shadowColor = "rgba(15, 23, 42, 0.16)";
-  ctx.shadowBlur = Math.round(14 * scale);
-  ctx.shadowOffsetY = Math.round(4 * scale);
+  ctx.shadowColor = "rgba(15, 23, 42, 0.14)";
+  ctx.shadowBlur = Math.round(10 * scale);
+  ctx.shadowOffsetY = Math.round(3 * scale);
 
-  drawRoundedRect(ctx, x, y, boxWidth, boxHeight, Math.round(12 * scale));
+  drawRoundedRect(ctx, x, y, boxWidth, boxHeight, Math.round(10 * scale));
   ctx.fillStyle = bgTint;
   ctx.fill();
 
   ctx.shadowColor = "transparent";
-  ctx.lineWidth = Math.max(1.5, Math.round(2 * scale));
+  ctx.lineWidth = Math.max(1.5, Math.round(1.75 * scale));
   ctx.strokeStyle = accentColor;
   ctx.stroke();
 
   // Left accent bar inside the score banner
   drawRoundedRect(
     ctx,
-    x + Math.round(6 * scale),
-    y + Math.round(8 * scale),
-    Math.round(5 * scale),
-    boxHeight - Math.round(16 * scale),
-    Math.round(3 * scale)
+    x + Math.round(5 * scale),
+    y + Math.round(7 * scale),
+    Math.round(4 * scale),
+    boxHeight - Math.round(14 * scale),
+    Math.round(2 * scale),
   );
   ctx.fillStyle = accentColor;
   ctx.fill();
@@ -107,17 +107,13 @@ function drawScoreStamp(
   ctx.textBaseline = "top";
   ctx.fillText(
     scoreText,
-    x + Math.round(20 * scale),
-    y + Math.round(12 * scale)
+    x + Math.round(16 * scale),
+    y + Math.round(9 * scale),
   );
 
   ctx.fillStyle = "#334155";
   ctx.font = `600 ${subFontSize}px system-ui, -apple-system, sans-serif`;
-  ctx.fillText(
-    subText,
-    x + Math.round(20 * scale),
-    y + Math.round(44 * scale)
-  );
+  ctx.fillText(subText, x + Math.round(16 * scale), y + Math.round(32 * scale));
   ctx.restore();
 }
 
@@ -128,17 +124,18 @@ function drawCheckMarkAnnotation(
   imgWidth: number,
   imgHeight: number,
   scale: number,
-  highlighted: boolean
+  highlighted: boolean,
 ) {
-  const pillSize = Math.round(32 * scale);
+  const pillSize = Math.round(30 * scale);
   const margin = Math.round(12 * scale);
+  const rightGap = anchorX < imgWidth * 0.72 ? 28 * scale : 10 * scale;
   const centerX = Math.min(
     imgWidth - margin - pillSize / 2,
-    Math.max(margin + pillSize / 2, anchorX + pillSize / 2 + 10 * scale)
+    Math.max(margin + pillSize / 2, anchorX + pillSize / 2 + rightGap),
   );
   const clampedY = Math.max(
     margin + pillSize / 2,
-    Math.min(imgHeight - margin - pillSize / 2, centerY)
+    Math.min(imgHeight - margin - pillSize / 2, centerY),
   );
 
   const boxX = centerX - pillSize / 2;
@@ -185,7 +182,7 @@ function drawWrongAnnotation(
   scale: number,
   correctOption: string,
   status: GradedQuestion["status"],
-  highlighted: boolean
+  highlighted: boolean,
 ) {
   const pillFontSize = Math.round(14 * scale);
   const isAmbiguous = status === "ambiguous";
@@ -207,13 +204,14 @@ function drawWrongAnnotation(
   const pillH = Math.round(30 * scale);
   const margin = Math.round(12 * scale);
 
-  let pillX = anchorX + Math.round(10 * scale);
+  const rightGap = anchorX < imgWidth * 0.72 ? 28 * scale : 10 * scale;
+  let pillX = anchorX + Math.round(rightGap);
   if (pillX + pillW > imgWidth - margin) {
     pillX = Math.max(margin, imgWidth - margin - pillW);
   }
   const pillY = Math.max(
     margin,
-    Math.min(imgHeight - margin - pillH, centerY - pillH / 2)
+    Math.min(imgHeight - margin - pillH, centerY - pillH / 2),
   );
 
   const borderColor = isAmbiguous ? "#d97706" : "#dc2626";
@@ -291,7 +289,7 @@ export const AnnotatedSheetCanvas = forwardRef<
     activeQuestionNumber,
     onInspectAnnotated,
   },
-  ref
+  ref,
 ) {
   const canvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -307,7 +305,7 @@ export const AnnotatedSheetCanvas = forwardRef<
   useEffect(() => {
     if (activeQuestionNumber == null) return;
     const target = questions.find(
-      (q) => q.questionNumber === activeQuestionNumber
+      (q) => q.questionNumber === activeQuestionNumber,
     );
     if (
       target &&
@@ -333,11 +331,11 @@ export const AnnotatedSheetCanvas = forwardRef<
                 el.onerror = () =>
                   reject(
                     new Error(
-                      `Failed to load student sheet page ${pageIndex + 1}.`
-                    )
+                      `Failed to load student sheet page ${pageIndex + 1}.`,
+                    ),
                   );
                 el.src = src;
-              }
+              },
             );
 
             if (cancelled) return;
@@ -361,9 +359,21 @@ export const AnnotatedSheetCanvas = forwardRef<
               drawScoreStamp(ctx, w, summary);
             }
 
-            const pageQuestions = questions.filter(
-              (q) => q.pageIndex === pageIndex
-            );
+            const pageQuestions = questions
+              .filter((q) => q.pageIndex === pageIndex)
+              .slice()
+              .sort((a, b) => {
+                const ay = (a.box_2d[0] + a.box_2d[2]) / 2;
+                const by = (b.box_2d[0] + b.box_2d[2]) / 2;
+                return ay !== by
+                  ? ay - by
+                  : a.questionNumber - b.questionNumber;
+              });
+
+            const placedBadges: Array<{ x: number; y: number }> = [];
+            const minVerticalGap = Math.round(32 * scale);
+            const sameColumnThreshold = Math.round(180 * scale);
+            const margin = Math.round(18 * scale);
 
             for (const q of pageQuestions) {
               const [ymin, xmin, ymax, xmax] = q.box_2d;
@@ -372,7 +382,21 @@ export const AnnotatedSheetCanvas = forwardRef<
               const pxXmin = (xmin / 1000) * w;
               const pxXmax = (xmax / 1000) * w;
 
-              const centerY = (pxYmin + pxYmax) / 2;
+              const isOption1 =
+                q.selectedOption === "A" || q.selectedOption === "1";
+              let centerY =
+                (pxYmin + pxYmax) / 2 + (isOption1 ? 10 * scale : 0);
+              for (const prev of placedBadges) {
+                if (
+                  Math.abs(prev.x - pxXmax) < sameColumnThreshold &&
+                  Math.abs(centerY - prev.y) < minVerticalGap
+                ) {
+                  centerY = prev.y + minVerticalGap;
+                }
+              }
+              centerY = Math.max(margin, Math.min(h - margin, centerY));
+              placedBadges.push({ x: pxXmax, y: centerY });
+
               const isHighlighted = activeQuestionNumber === q.questionNumber;
 
               if (isHighlighted) {
@@ -388,7 +412,7 @@ export const AnnotatedSheetCanvas = forwardRef<
                   Math.max(4, pxXmin - 6 * scale),
                   Math.max(4, pxYmin - 6 * scale),
                   Math.max(24, pxXmax - pxXmin + 12 * scale),
-                  Math.max(24, pxYmax - pxYmin + 12 * scale)
+                  Math.max(24, pxYmax - pxYmin + 12 * scale),
                 );
                 ctx.restore();
               }
@@ -401,7 +425,7 @@ export const AnnotatedSheetCanvas = forwardRef<
                   w,
                   h,
                   scale,
-                  isHighlighted
+                  isHighlighted,
                 );
               } else {
                 drawWrongAnnotation(
@@ -413,18 +437,18 @@ export const AnnotatedSheetCanvas = forwardRef<
                   scale,
                   q.correctOption,
                   q.status,
-                  isHighlighted
+                  isHighlighted,
                 );
               }
             }
-          })
+          }),
         );
       } catch (err) {
         if (!cancelled) {
           setRenderError(
             err instanceof Error
               ? err.message
-              : "Failed to render annotated canvas."
+              : "Failed to render annotated canvas.",
           );
         }
       }
@@ -442,7 +466,7 @@ export const AnnotatedSheetCanvas = forwardRef<
       exportPng: () => {
         const canvases = canvasRefs.current.filter(
           (c): c is HTMLCanvasElement =>
-            c !== null && c.width > 0 && c.height > 0
+            c !== null && c.width > 0 && c.height > 0,
         );
         if (canvases.length === 0) return;
 
@@ -480,7 +504,7 @@ export const AnnotatedSheetCanvas = forwardRef<
       exportPdf: () => {
         const canvases = canvasRefs.current.filter(
           (c): c is HTMLCanvasElement =>
-            c !== null && c.width > 0 && c.height > 0
+            c !== null && c.width > 0 && c.height > 0,
         );
         if (canvases.length === 0) return;
 
@@ -505,11 +529,11 @@ export const AnnotatedSheetCanvas = forwardRef<
         });
 
         doc.save(
-          `snapgrade-graded-${summary.totalScore}-of-${summary.maxScore}.pdf`
+          `snapgrade-graded-${summary.totalScore}-of-${summary.maxScore}.pdf`,
         );
       },
     }),
-    [summary.maxScore, summary.totalScore]
+    [summary.maxScore, summary.totalScore],
   );
 
   const handleOpenFullscreen = (pageIndex: number) => {
@@ -573,7 +597,7 @@ export const AnnotatedSheetCanvas = forwardRef<
           key={pageIndex}
           className={cn(
             "relative overflow-hidden rounded-lg border border-[#1a1a1a] bg-black",
-            pageIndex !== safePage && "hidden"
+            pageIndex !== safePage && "hidden",
           )}
         >
           <button

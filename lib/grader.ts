@@ -20,15 +20,37 @@ function normalizeOption(option: string | null | undefined): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-function clampBox(box: BoundingBox, fallbackRowIndex: number): BoundingBox {
-  const [rawYmin, rawXmin, rawYmax, rawXmax] = box;
+function clampBox(
+  box: BoundingBox,
+  fallbackRowIndex: number,
+  totalQuestionsOnPage: number
+): BoundingBox {
+  let [rawYmin, rawXmin, rawYmax, rawXmax] = box;
+
+  // Handle models that occasionally emit 0..1 normalized floats instead of 0..1000
+  const maxAbs = Math.max(
+    Math.abs(rawYmin),
+    Math.abs(rawXmin),
+    Math.abs(rawYmax),
+    Math.abs(rawXmax)
+  );
+  if (maxAbs > 0 && maxAbs <= 1) {
+    rawYmin *= 1000;
+    rawXmin *= 1000;
+    rawYmax *= 1000;
+    rawXmax *= 1000;
+  }
+
   const values = [rawYmin, rawXmin, rawYmax, rawXmax].map((v) =>
     Number.isFinite(v) ? Math.max(0, Math.min(1000, Math.round(v))) : 0
   );
-  const [ymin, xmin, ymax, xmax] = values;
+  let [ymin, xmin, ymax, xmax] = values;
+  if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+  if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+
   if (ymax <= ymin || xmax <= xmin) {
-    // Provide a sensible non-degenerate fallback location if Gemini returns a zeroed box
-    const rowY = Math.min(920, 140 + fallbackRowIndex * 42);
+    const denom = Math.max(totalQuestionsOnPage, 1);
+    const rowY = Math.round(140 + ((fallbackRowIndex + 0.5) / denom) * 760);
     return [rowY, 420, Math.min(980, rowY + 32), 780];
   }
   return [ymin, xmin, ymax, xmax];
@@ -168,7 +190,11 @@ export function gradeExam(
       pageIndex,
       selectedOption: normalizedSelected,
       status,
-      box_2d: clampBox(studentItem?.box_2d ?? [0, 0, 0, 0], idx),
+      box_2d: clampBox(
+        studentItem?.box_2d ?? [0, 0, 0, 0],
+        idx,
+        sortedQuestions.length
+      ),
       isCorrect,
       marksAwarded,
       maxMarks: roundScore(marksPerQuestion),
