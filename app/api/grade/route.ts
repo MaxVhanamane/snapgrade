@@ -10,7 +10,7 @@ import {
   type TeacherAnswer,
 } from "@/lib/types";
 
-type AiProvider = "groq" | "gemini";
+type AiProvider = "groq" | "gemini" | "cloudflare";
 
 const GEMINI_FALLBACK_CHAIN = [
   "gemini-3.8-flash",
@@ -22,6 +22,16 @@ const GROQ_VISION_MODELS = ["qwen/qwen3.8-27b"] as const;
 const GROQ_MAX_IMAGES_PER_REQUEST = 3;
 const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
+
+const CLOUDFLARE_VISION_MODELS = [
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+  "@cf/google/gemma-4-26b-a4b-it",
+] as const;
+const CLOUDFLARE_MAX_IMAGES_PER_REQUEST = 3;
+
+function getCloudflareChatCompletionsUrl(accountId: string): string {
+  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`;
+}
 
 const TeacherExtractionSchema = z.object({
   answers: z.array(TeacherAnswerSchema),
@@ -245,6 +255,9 @@ const DATA_URL_RE =
 function resolveProvider(): AiProvider {
   const raw = (process.env.AI_PROVIDER ?? "groq").trim().toLowerCase();
   if (raw === "gemini" || raw === "google") return "gemini";
+  if (raw === "cloudflare" || raw === "cf" || raw === "workers-ai") {
+    return "cloudflare";
+  }
   return "groq";
 }
 
@@ -291,16 +304,16 @@ function buildGeminiParts(
   return parts;
 }
 
-type GroqContentPart =
+type OpenAiContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-function buildGroqParts(
+function buildOpenAiVisionParts(
   images: string[],
   roleLabel: string,
   pageOffset = 0
-): GroqContentPart[] {
-  const parts: GroqContentPart[] = [];
+): OpenAiContentPart[] {
+  const parts: OpenAiContentPart[] = [];
   images.forEach((img, index) => {
     const globalIndex = pageOffset + index;
     const { normalizedUrl } = validateAndNormalizeImageDataUrl(
@@ -346,7 +359,7 @@ function buildTeacherPrompt(
   }
 
   lines.push(
-    "Return questionNumber, uppercase correctOption ('A'..'E'), and confidence ('high'|'low'), sorted ascending by questionNumber."
+    'Return ONLY valid JSON with shape {"answers":[{"questionNumber":1,"correctOption":"A","confidence":"high"}]}, sorted ascending by questionNumber.'
   );
   return lines.join(" ");
 }
@@ -361,7 +374,7 @@ function buildStudentPrompt(
     `REQUIRED COMPLETENESS: You MUST return ${expectedQuestionNumbers.length} entries in 'responses'—one for EVERY question number in [${expectedQuestionNumbers.join(", ")}]. Do NOT skip any question.`,
     "Pages may be uploaded in ANY or RANDOM order; always use the exact printed questionNumber and 0-based pageIndex label.",
     "CRITICAL MARK-ALIGNMENT RULE: On horizontal option rows (e.g., `A) ...  ✓ B) ...`), a checkmark (`✓`) placed immediately to the LEFT of `B)` marks option `B`, NOT `A`. On vertical option lists, locate the bottom V-vertex of the checkmark (not the upward tail).",
-    "For each question: set status='answered' and selectedOption='A'..'E' if exactly 1 option is marked; status='unanswered' and selectedOption=null if NO option is marked; status='ambiguous' and selectedOption=null if multiple options are marked or overwritten.",
+    "For each question: set status='answered' and selectedOption='A'..'E' if 1 option is marked; status='unanswered' and selectedOption=null if NO option is marked; set status='ambiguous' and selectedOption=null ONLY if there are clearly TWO OR MORE separate marks/ticks on different options for the same question (a single checkmark sitting in the gap between A's text and B) is NOT ambiguous—assign it to B).",
   ];
 
   if (ocrHints && ocrHints.trim().length > 0) {
@@ -372,11 +385,15 @@ function buildStudentPrompt(
 
   if (coordMode === "named") {
     lines.push(
-      "Also output integer 0..1000 ymin, xmin, ymax, xmax bounding the question's numbered header line (e.g., '1. What is...')."
+      'Also output integer 0..1000 ymin, xmin, ymax, xmax bounding the question\'s numbered header line (e.g., "1. What is..."). Return ONLY valid JSON with shape {"responses":[{"pageIndex":0,"questionNumber":1,"selectedOption":"A","status":"answered","ymin":0,"xmin":0,"ymax":0,"xmax":0}]}.'
     );
   } else if (coordMode === "box2d") {
     lines.push(
-      "Also output box_2d [ymin, xmin, ymax, xmax] (0..1000) bounding the question's numbered header line (e.g., '1. What is...')."
+      'Also output box_2d [ymin, xmin, ymax, xmax] (0..1000) bounding the question\'s numbered header line (e.g., "1. What is...").'
+    );
+  } else {
+    lines.push(
+      'Return ONLY valid JSON with shape {"responses":[{"pageIndex":0,"questionNumber":1,"selectedOption":"A","status":"answered"}]}.'
     );
   }
 
@@ -410,7 +427,13 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function extractJsonText(raw: string): string {
   const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   const fencedMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(withoutThink);
-  return fencedMatch ? fencedMatch[1].trim() : withoutThink;
+  const candidate = fencedMatch ? fencedMatch[1].trim() : withoutThink;
+  const firstBrace = candidate.indexOf("{");
+  const lastBrace = candidate.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1);
+  }
+  return candidate;
 }
 
 function getRetryDelayMs(err: unknown, attempt: number): number {
@@ -481,17 +504,28 @@ async function callGeminiStructured<T>(
   throw lastError;
 }
 
-async function callGroqStructured<T>(
-  apiKey: string,
-  content: GroqContentPart[],
-  jsonSchema: { name: string; strict: boolean; schema: Record<string, unknown> },
-  zodSchema: z.ZodType<T>,
-  maxCompletionTokens: number
-): Promise<{ data: T; modelUsed: string }> {
-  const customModel = process.env.GROQ_MODEL?.trim();
-  const models = customModel
-    ? [customModel, ...GROQ_VISION_MODELS.filter((m) => m !== customModel)]
-    : [...GROQ_VISION_MODELS];
+async function callOpenAiCompatibleStructured<T>(params: {
+  providerLabel: string;
+  endpointUrl: string;
+  apiKey: string;
+  models: string[];
+  content: OpenAiContentPart[];
+  jsonSchema: { name: string; strict: boolean; schema: Record<string, unknown> };
+  zodSchema: z.ZodType<T>;
+  maxCompletionTokens: number;
+  useMaxTokensField?: boolean;
+}): Promise<{ data: T; modelUsed: string }> {
+  const {
+    providerLabel,
+    endpointUrl,
+    apiKey,
+    models,
+    content,
+    jsonSchema,
+    zodSchema,
+    maxCompletionTokens,
+    useMaxTokensField = false,
+  } = params;
 
   let lastError: unknown;
   for (const model of models) {
@@ -502,7 +536,6 @@ async function callGroqStructured<T>(
           model,
           temperature: 0,
           seed: 42,
-          max_completion_tokens: maxCompletionTokens,
           messages: [{ role: "user", content }],
           response_format: {
             type: "json_schema",
@@ -510,12 +543,18 @@ async function callGroqStructured<T>(
           },
         };
 
+        if (useMaxTokensField) {
+          requestBody.max_tokens = maxCompletionTokens;
+        } else {
+          requestBody.max_completion_tokens = maxCompletionTokens;
+        }
+
         if (supportsReasoning) {
           requestBody.reasoning_effort = "none";
           requestBody.reasoning_format = "hidden";
         }
 
-        let res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        let res = await fetch(endpointUrl, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -524,12 +563,28 @@ async function callGroqStructured<T>(
           body: JSON.stringify(requestBody),
         });
 
-        if (!res.ok && supportsReasoning && res.status === 400) {
+        if (!res.ok && res.status === 400) {
           const errText = await res.text().catch(() => "");
-          if (errText.toLowerCase().includes("reasoning")) {
+          const lowerErr = errText.toLowerCase();
+
+          if (supportsReasoning && lowerErr.includes("reasoning")) {
             delete requestBody.reasoning_effort;
             delete requestBody.reasoning_format;
-            res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+            res = await fetch(endpointUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify(requestBody),
+            });
+          } else if (
+            lowerErr.includes("json_schema") ||
+            lowerErr.includes("response_format") ||
+            lowerErr.includes("structured")
+          ) {
+            delete requestBody.response_format;
+            res = await fetch(endpointUrl, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
@@ -538,14 +593,14 @@ async function callGroqStructured<T>(
               body: JSON.stringify(requestBody),
             });
           } else {
-            throw new Error(`Groq API 400: ${errText}`);
+            throw new Error(`${providerLabel} API 400: ${errText}`);
           }
         }
 
         if (!res.ok) {
           const errText = await res.text().catch(() => "");
           throw new Error(
-            `Groq API ${res.status}: ${errText || res.statusText}`
+            `${providerLabel} API ${res.status}: ${errText || res.statusText}`
           );
         }
 
@@ -584,7 +639,7 @@ async function callGroqStructured<T>(
       } catch (err) {
         lastError = err;
         console.error(
-          `[SnapGrade] Groq ${model} attempt ${attempt + 1} failed:`,
+          `[SnapGrade] ${providerLabel} ${model} attempt ${attempt + 1} failed:`,
           err
         );
         if (!isRetryableModelError(err)) {
@@ -725,33 +780,61 @@ async function extractWithGemini(
   };
 }
 
-async function extractWithGroq(
-  apiKey: string,
-  teacherImages: string[],
-  studentImages: string[],
-  hasOcrAnchors: boolean,
-  expectedQuestions?: number[],
-  teacherOcrHints?: string,
-  ocrHints?: string
-): Promise<{
+async function extractWithOpenAiVisionProvider(params: {
+  providerLabel: string;
+  endpointUrl: string;
+  apiKey: string;
+  models: string[];
+  maxImagesPerRequest: number;
+  useMaxTokensField?: boolean;
+  teacherImages: string[];
+  studentImages: string[];
+  hasOcrAnchors: boolean;
+  expectedQuestions?: number[];
+  teacherOcrHints?: string;
+  ocrHints?: string;
+}): Promise<{
   answers: TeacherAnswer[];
   responses: StudentResponse[];
   modelUsed: string;
 }> {
-  // Call 1: Teacher Answer Key ONLY (compact schema -> ~120 tokens for 10 questions)
-  const teacherBatches = chunkArray(teacherImages, GROQ_MAX_IMAGES_PER_REQUEST);
+  const {
+    providerLabel,
+    endpointUrl,
+    apiKey,
+    models,
+    maxImagesPerRequest,
+    useMaxTokensField = false,
+    teacherImages,
+    studentImages,
+    hasOcrAnchors,
+    expectedQuestions,
+    teacherOcrHints,
+    ocrHints,
+  } = params;
+
+  const teacherBatches = chunkArray(teacherImages, maxImagesPerRequest);
   let allTeacherAnswers: TeacherAnswer[] = [];
   let modelUsed = "";
 
   const perTeacherBatchMax = expectedQuestions?.length
-    ? Math.min(360, Math.max(180, Math.ceil(expectedQuestions.length / teacherBatches.length) * 18 + 60))
+    ? Math.min(
+      360,
+      Math.max(
+        180,
+        Math.ceil(expectedQuestions.length / teacherBatches.length) * 18 + 60
+      )
+    )
     : 320;
 
   for (let b = 0; b < teacherBatches.length; b++) {
-    const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
-    const batchResult = await callGroqStructured(
+    const offset = b * maxImagesPerRequest;
+    const batchResult = await callOpenAiCompatibleStructured({
+      providerLabel,
+      endpointUrl,
       apiKey,
-      [
+      models,
+      content: [
         {
           type: "text",
           text: buildTeacherPrompt(
@@ -759,12 +842,17 @@ async function extractWithGroq(
             teacherOcrHints
           ),
         },
-        ...buildGroqParts(teacherBatches[b], "Teacher Answer Key", offset),
+        ...buildOpenAiVisionParts(
+          teacherBatches[b],
+          "Teacher Answer Key",
+          offset
+        ),
       ],
-      groqTeacherJsonSchema,
-      TeacherExtractionSchema,
-      perTeacherBatchMax
-    );
+      jsonSchema: groqTeacherJsonSchema,
+      zodSchema: TeacherExtractionSchema,
+      maxCompletionTokens: perTeacherBatchMax,
+      useMaxTokensField,
+    });
     modelUsed = batchResult.modelUsed;
     allTeacherAnswers = mergeTeacherAnswers(
       allTeacherAnswers,
@@ -772,21 +860,28 @@ async function extractWithGroq(
     );
   }
 
-  // Targeted repair if Groq skipped any OCR-known teacher question
   if (expectedQuestions && expectedQuestions.length > 0) {
     const seen = new Set(allTeacherAnswers.map((a) => a.questionNumber));
     const missing = expectedQuestions.filter((n) => !seen.has(n));
     if (missing.length > 0 && teacherBatches.length === 1) {
-      const repair = await callGroqStructured(
+      const repair = await callOpenAiCompatibleStructured({
+        providerLabel,
+        endpointUrl,
         apiKey,
-        [
+        models,
+        content: [
           { type: "text", text: buildTeacherPrompt(missing, teacherOcrHints) },
-          ...buildGroqParts(teacherBatches[0], "Teacher Answer Key", 0),
+          ...buildOpenAiVisionParts(
+            teacherBatches[0],
+            "Teacher Answer Key",
+            0
+          ),
         ],
-        groqTeacherJsonSchema,
-        TeacherExtractionSchema,
-        Math.min(240, missing.length * 20 + 60)
-      );
+        jsonSchema: groqTeacherJsonSchema,
+        zodSchema: TeacherExtractionSchema,
+        maxCompletionTokens: Math.min(240, missing.length * 20 + 60),
+        useMaxTokensField,
+      });
       allTeacherAnswers = mergeTeacherAnswers(
         allTeacherAnswers,
         repair.data.answers
@@ -802,12 +897,11 @@ async function extractWithGroq(
     new Set(allTeacherAnswers.map((a) => a.questionNumber))
   ).sort((a, b) => a - b);
 
-  // Call 2: Student Answer Sheet ONLY
-  const studentBatches = chunkArray(studentImages, GROQ_MAX_IMAGES_PER_REQUEST);
+  const studentBatches = chunkArray(studentImages, maxImagesPerRequest);
   let allStudentResponses: StudentResponse[] = [];
 
   for (let b = 0; b < studentBatches.length; b++) {
-    const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
+    const offset = b * maxImagesPerRequest;
 
     if (hasOcrAnchors) {
       const maxTokens = Math.min(
@@ -817,32 +911,40 @@ async function extractWithGroq(
           Math.ceil(expectedNumbers.length / studentBatches.length) * 22 + 60
         )
       );
-      const batchResult = await callGroqStructured(
+      const batchResult = await callOpenAiCompatibleStructured({
+        providerLabel,
+        endpointUrl,
         apiKey,
-        [
+        models,
+        content: [
           {
             type: "text",
             text: buildStudentPrompt(expectedNumbers, "none", ocrHints),
           },
-          ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
+          ...buildOpenAiVisionParts(
+            studentBatches[b],
+            "Student Answer Sheet",
+            offset
+          ),
         ],
-        groqStudentNoCoordsJsonSchema,
-        GroqStudentNoCoordsSchema,
-        maxTokens
-      );
+        jsonSchema: groqStudentNoCoordsJsonSchema,
+        zodSchema: GroqStudentNoCoordsSchema,
+        maxCompletionTokens: maxTokens,
+        useMaxTokensField,
+      });
       modelUsed = batchResult.modelUsed;
 
       const mapped: StudentResponse[] = batchResult.data.responses.map(
         (item) => {
           const validPageIndex =
             item.pageIndex >= offset &&
-            item.pageIndex < offset + studentBatches[b].length
+              item.pageIndex < offset + studentBatches[b].length
               ? item.pageIndex
               : offset +
-                Math.max(
-                  0,
-                  Math.min(studentBatches[b].length - 1, item.pageIndex)
-                );
+              Math.max(
+                0,
+                Math.min(studentBatches[b].length - 1, item.pageIndex)
+              );
 
           return {
             pageIndex: validPageIndex,
@@ -862,32 +964,40 @@ async function extractWithGroq(
           Math.ceil(expectedNumbers.length / studentBatches.length) * 38 + 60
         )
       );
-      const batchResult = await callGroqStructured(
+      const batchResult = await callOpenAiCompatibleStructured({
+        providerLabel,
+        endpointUrl,
         apiKey,
-        [
+        models,
+        content: [
           {
             type: "text",
             text: buildStudentPrompt(expectedNumbers, "named", ocrHints),
           },
-          ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
+          ...buildOpenAiVisionParts(
+            studentBatches[b],
+            "Student Answer Sheet",
+            offset
+          ),
         ],
-        groqStudentWithCoordsJsonSchema,
-        GroqStudentWithCoordsSchema,
-        maxTokens
-      );
+        jsonSchema: groqStudentWithCoordsJsonSchema,
+        zodSchema: GroqStudentWithCoordsSchema,
+        maxCompletionTokens: maxTokens,
+        useMaxTokensField,
+      });
       modelUsed = batchResult.modelUsed;
 
       const mapped: StudentResponse[] = batchResult.data.responses.map(
         (item) => {
           const validPageIndex =
             item.pageIndex >= offset &&
-            item.pageIndex < offset + studentBatches[b].length
+              item.pageIndex < offset + studentBatches[b].length
               ? item.pageIndex
               : offset +
-                Math.max(
-                  0,
-                  Math.min(studentBatches[b].length - 1, item.pageIndex)
-                );
+              Math.max(
+                0,
+                Math.min(studentBatches[b].length - 1, item.pageIndex)
+              );
 
           return {
             pageIndex: validPageIndex,
@@ -902,7 +1012,6 @@ async function extractWithGroq(
     }
   }
 
-  // Targeted repair if Groq skipped any student question on a single-batch sheet
   if (studentBatches.length === 1) {
     const seenStudent = new Set(
       allStudentResponses.map((r) => r.questionNumber)
@@ -910,19 +1019,27 @@ async function extractWithGroq(
     const missingStudent = expectedNumbers.filter((n) => !seenStudent.has(n));
     if (missingStudent.length > 0) {
       if (hasOcrAnchors) {
-        const repair = await callGroqStructured(
+        const repair = await callOpenAiCompatibleStructured({
+          providerLabel,
+          endpointUrl,
           apiKey,
-          [
+          models,
+          content: [
             {
               type: "text",
               text: buildStudentPrompt(missingStudent, "none", ocrHints),
             },
-            ...buildGroqParts(studentBatches[0], "Student Answer Sheet", 0),
+            ...buildOpenAiVisionParts(
+              studentBatches[0],
+              "Student Answer Sheet",
+              0
+            ),
           ],
-          groqStudentNoCoordsJsonSchema,
-          GroqStudentNoCoordsSchema,
-          Math.min(260, missingStudent.length * 24 + 60)
-        );
+          jsonSchema: groqStudentNoCoordsJsonSchema,
+          zodSchema: GroqStudentNoCoordsSchema,
+          maxCompletionTokens: Math.min(260, missingStudent.length * 24 + 60),
+          useMaxTokensField,
+        });
         const mappedRepair: StudentResponse[] = repair.data.responses.map(
           (item) => ({
             pageIndex: Math.max(
@@ -940,19 +1057,27 @@ async function extractWithGroq(
           mappedRepair
         );
       } else {
-        const repair = await callGroqStructured(
+        const repair = await callOpenAiCompatibleStructured({
+          providerLabel,
+          endpointUrl,
           apiKey,
-          [
+          models,
+          content: [
             {
               type: "text",
               text: buildStudentPrompt(missingStudent, "named", ocrHints),
             },
-            ...buildGroqParts(studentBatches[0], "Student Answer Sheet", 0),
+            ...buildOpenAiVisionParts(
+              studentBatches[0],
+              "Student Answer Sheet",
+              0
+            ),
           ],
-          groqStudentWithCoordsJsonSchema,
-          GroqStudentWithCoordsSchema,
-          Math.min(340, missingStudent.length * 40 + 60)
-        );
+          jsonSchema: groqStudentWithCoordsJsonSchema,
+          zodSchema: GroqStudentWithCoordsSchema,
+          maxCompletionTokens: Math.min(340, missingStudent.length * 40 + 60),
+          useMaxTokensField,
+        });
         const mappedRepair: StudentResponse[] = repair.data.responses.map(
           (item) => ({
             pageIndex: Math.max(
@@ -980,6 +1105,12 @@ async function extractWithGroq(
   };
 }
 
+function getProviderDisplayName(provider: AiProvider): string {
+  if (provider === "groq") return "Groq";
+  if (provider === "cloudflare") return "Cloudflare Workers AI";
+  return "Gemini";
+}
+
 function getErrorStatusAndMessage(
   err: unknown,
   provider: AiProvider
@@ -989,7 +1120,7 @@ function getErrorStatusAndMessage(
   message: string;
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
-  const providerName = provider === "groq" ? "Groq" : "Gemini";
+  const providerName = getProviderDisplayName(provider);
 
   if (rawMessage === "NO_TEACHER_ANSWERS") {
     return {
@@ -1026,7 +1157,8 @@ function getErrorStatusAndMessage(
     lower.includes("429") ||
     lower.includes("resource_exhausted") ||
     lower.includes("rate limit") ||
-    lower.includes("quota")
+    lower.includes("quota") ||
+    lower.includes("neuron")
   ) {
     return {
       status: 429,
@@ -1042,10 +1174,15 @@ function getErrorStatusAndMessage(
     lower.includes("incorrect api key") ||
     lower.includes("invalid_api_key") ||
     lower.includes("permission_denied") ||
-    lower.includes("unauthenticated")
+    lower.includes("unauthenticated") ||
+    lower.includes("authentication")
   ) {
     const keyHint =
-      provider === "groq" ? "GROQ_API_KEY" : "GEMINI_API_KEY";
+      provider === "groq"
+        ? "GROQ_API_KEY"
+        : provider === "cloudflare"
+          ? "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN"
+          : "GEMINI_API_KEY";
     return {
       status: 401,
       code: "INVALID_API_KEY",
@@ -1115,15 +1252,61 @@ export async function POST(request: Request) {
           { status: 500 }
         );
       }
-      ({ answers, responses, modelUsed } = await extractWithGroq(
-        groqKey,
+
+      const customModel = process.env.GROQ_MODEL?.trim();
+      const groqModels = customModel
+        ? [customModel, ...GROQ_VISION_MODELS.filter((m) => m !== customModel)]
+        : [...GROQ_VISION_MODELS];
+
+      ({ answers, responses, modelUsed } = await extractWithOpenAiVisionProvider({
+        providerLabel: "Groq",
+        endpointUrl: GROQ_CHAT_COMPLETIONS_URL,
+        apiKey: groqKey,
+        models: groqModels,
+        maxImagesPerRequest: GROQ_MAX_IMAGES_PER_REQUEST,
         teacherImages,
         studentImages,
-        Boolean(hasOcrAnchors),
+        hasOcrAnchors: Boolean(hasOcrAnchors),
         expectedQuestions,
         teacherOcrHints,
-        ocrHints
-      ));
+        ocrHints,
+      }));
+    } else if (provider === "cloudflare") {
+      const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+      const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+      if (!accountId || !apiToken) {
+        return NextResponse.json(
+          {
+            code: "MISSING_API_KEY",
+            error:
+              "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must be configured for AI_PROVIDER=cloudflare. Add both to .env.local and restart the dev server.",
+          },
+          { status: 500 }
+        );
+      }
+
+      const customModel = process.env.CLOUDFLARE_MODEL?.trim();
+      const cfModels = customModel
+        ? [
+          customModel,
+          ...CLOUDFLARE_VISION_MODELS.filter((m) => m !== customModel),
+        ]
+        : [...CLOUDFLARE_VISION_MODELS];
+
+      ({ answers, responses, modelUsed } = await extractWithOpenAiVisionProvider({
+        providerLabel: "Cloudflare",
+        endpointUrl: getCloudflareChatCompletionsUrl(accountId),
+        apiKey: apiToken,
+        models: cfModels,
+        maxImagesPerRequest: CLOUDFLARE_MAX_IMAGES_PER_REQUEST,
+        useMaxTokensField: true,
+        teacherImages,
+        studentImages,
+        hasOcrAnchors: Boolean(hasOcrAnchors),
+        expectedQuestions,
+        teacherOcrHints,
+        ocrHints,
+      }));
     } else {
       const geminiKey = process.env.GEMINI_API_KEY?.trim();
       if (!geminiKey) {
