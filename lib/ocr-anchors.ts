@@ -30,9 +30,10 @@ const QUESTION_HEADER_RE =
   /^(?:Q\.?\s*|Question\s*)?(\d{1,3})\s*(?:[.):,\-]\s+|\s+)(.+)$/i;
 const QUESTION_ONLY_NUM_RE = /^(?:Q\.?\s*)?(\d{1,3})[.):]?$/i;
 const VERTICAL_OPTION_RE =
-  /^\s*[\(\[]?\s*([A-E])\s*[\)\].:\-]\s*(.*)$/i;
-const INLINE_OPTION_TOKEN_RE = /^[\(\[]?([A-E])[\)\].:]$/i;
-const INLINE_PAREN_OPTION_RE = /^\(([A-E])\)$/i;
+  /^\s*[vV\/\\+✓✔'~*•\-]{0,4}[\(\[]?\s*([A-E])[\)\].:\-]\s*(.*)$/;
+// Matches tokens like "A)", "(B)", "VA)", "v/'B)", "+/B)", "v/C)", "A)98m/s?" (case-sensitive A-E!)
+const INLINE_OPTION_PREFIX_RE =
+  /^[vV\/\\+✓✔'~*•\-]{0,4}[\(\[]?([A-E])[\)\].:](.*)$/;
 
 function normalizeBbox(
   x0: number,
@@ -82,16 +83,24 @@ function extractInlineOptions(line: OcrLineBox): {
   boxes: Record<string, BoundingBox>;
   texts: Record<string, string>;
 } {
-  const found: Array<{ letter: string; idx: number; box: BoundingBox }> = [];
+  const found: Array<{
+    letter: string;
+    idx: number;
+    inlineTail: string;
+    box: BoundingBox;
+  }> = [];
+
   for (let i = 0; i < line.words.length; i++) {
     const w = line.words[i].text.trim();
-    const m = INLINE_OPTION_TOKEN_RE.exec(w) ?? INLINE_PAREN_OPTION_RE.exec(w);
+    const m = INLINE_OPTION_PREFIX_RE.exec(w);
     if (m) {
-      const letter = m[1].toUpperCase();
+      const letter = m[1];
+      const inlineTail = m[2]?.trim() ?? "";
       if (!found.some((f) => f.letter === letter)) {
         found.push({
           letter,
           idx: i,
+          inlineTail,
           box: [
             line.words[i].y0,
             line.words[i].x0,
@@ -119,10 +128,14 @@ function extractInlineOptions(line: OcrLineBox): {
     const maxY = Math.max(curr.box[2], line.words[rightWordIdx].y1);
     boxes[curr.letter] = [minY, curr.box[1], maxY, rightX];
 
-    const snippet = line.words
-      .slice(curr.idx + 1, rightWordIdx + 1)
+    const followingWords = line.words
+      .slice(curr.idx + 1, next ? next.idx : line.words.length)
       .map((w) => w.text)
+      .join(" ");
+    const snippet = [curr.inlineTail, followingWords]
+      .filter(Boolean)
       .join(" ")
+      .replace(/\s*~~\s*/g, " ")
       .trim()
       .slice(0, 48);
     if (snippet) {
@@ -225,23 +238,20 @@ function parseColumnLines(
     let optionBoxes: Record<string, BoundingBox> = {};
     let optionTexts: Record<string, string> = {};
 
-    for (const line of blockLines) {
+    for (let li = 0; li < blockLines.length; li++) {
+      const line = blockLines[li];
       const inline = extractInlineOptions(line);
       if (Object.keys(inline.boxes).length >= 2) {
         optionBoxes = { ...optionBoxes, ...inline.boxes };
         optionTexts = { ...optionTexts, ...inline.texts };
-      }
-    }
-
-    if (Object.keys(optionBoxes).length === 0) {
-      for (let li = 1; li < blockLines.length; li++) {
-        const line = blockLines[li];
+      } else if (li >= 1) {
+        // Handle single-option lines (e.g., "D) Increasing mass" on a wrapped second line)
         const m = VERTICAL_OPTION_RE.exec(line.text);
         if (m) {
           const letter = m[1].toUpperCase();
           if (!optionBoxes[letter]) {
             optionBoxes[letter] = [line.y0, line.x0, line.y1, line.x1];
-            const snippet = m[2].trim().slice(0, 48);
+            const snippet = m[2].replace(/\s*~~\s*/g, " ").trim().slice(0, 48);
             if (snippet) {
               optionTexts[letter] = snippet;
             }
@@ -389,22 +399,28 @@ async function buildContrastCanvasForOcr(
 }
 
 /**
- * Runs client-side Tesseract.js OCR across student sheet pages to extract exact
- * deterministic bounding boxes and option text labels for each question.
+ * Runs client-side Tesseract.js OCR across both Teacher Key and Student Sheet
+ * using a single shared worker to extract question numbers, headers, and option texts.
  */
-export async function extractStudentAnchorsClient(
+export async function extractSheetAnchorsClient(
+  teacherImages: string[],
   studentImages: string[]
-): Promise<QuestionAnchor[]> {
-  if (studentImages.length === 0) return [];
+): Promise<{
+  teacherAnchors: QuestionAnchor[];
+  studentAnchors: QuestionAnchor[];
+}> {
+  if (teacherImages.length === 0 && studentImages.length === 0) {
+    return { teacherAnchors: [], studentAnchors: [] };
+  }
 
   const { createWorker } = await import("tesseract.js");
   const worker = await createWorker("eng");
-  const allAnchors: QuestionAnchor[] = [];
 
-  try {
-    for (let pageIndex = 0; pageIndex < studentImages.length; pageIndex++) {
+  const runOnImages = async (images: string[]): Promise<QuestionAnchor[]> => {
+    const anchors: QuestionAnchor[] = [];
+    for (let pageIndex = 0; pageIndex < images.length; pageIndex++) {
       const { canvas, width, height } = await buildContrastCanvasForOcr(
-        studentImages[pageIndex]
+        images[pageIndex]
       );
       const result = await worker.recognize(canvas, {}, { blocks: true });
 
@@ -447,13 +463,25 @@ export async function extractStudentAnchorsClient(
         }
       }
 
-      allAnchors.push(...parsePageQuestionAnchors(ocrLines, pageIndex));
+      anchors.push(...parsePageQuestionAnchors(ocrLines, pageIndex));
     }
+    return anchors;
+  };
+
+  try {
+    const teacherAnchors = await runOnImages(teacherImages);
+    const studentAnchors = await runOnImages(studentImages);
+    return { teacherAnchors, studentAnchors };
   } finally {
     await worker.terminate();
   }
+}
 
-  return allAnchors;
+export async function extractStudentAnchorsClient(
+  studentImages: string[]
+): Promise<QuestionAnchor[]> {
+  const { studentAnchors } = await extractSheetAnchorsClient([], studentImages);
+  return studentAnchors;
 }
 
 /**

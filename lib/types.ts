@@ -50,6 +50,8 @@ export const GradeRequestSchema = z.object({
     .max(100, "Marks per question cannot exceed 100."),
   hasOcrAnchors: z.boolean().optional(),
   ocrHints: z.string().max(6000).optional(),
+  expectedQuestions: z.array(z.number().int().positive()).max(200).optional(),
+  teacherOcrHints: z.string().max(6000).optional(),
 });
 export type GradeRequest = z.infer<typeof GradeRequestSchema>;
 

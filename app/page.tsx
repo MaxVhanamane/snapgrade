@@ -31,7 +31,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { generateDemoSheets } from "@/lib/demo-sheets";
 import { recalculateGrading } from "@/lib/grader";
 import {
-  extractStudentAnchorsClient,
+  extractSheetAnchorsClient,
   formatAnchorsForPrompt,
   snapQuestionsToAnchors,
   type QuestionAnchor,
@@ -310,13 +310,24 @@ export default function HomePage() {
     }, 1800);
 
     try {
+      let teacherAnchors: QuestionAnchor[] = [];
       let anchors: QuestionAnchor[] = [];
       try {
-        anchors = await extractStudentAnchorsClient(studentSheet.images);
+        const extracted = await extractSheetAnchorsClient(
+          teacherSheet.images,
+          studentSheet.images
+        );
+        teacherAnchors = extracted.teacherAnchors;
+        anchors = extracted.studentAnchors;
       } catch (ocrErr) {
         console.warn("[SnapGrade] Client OCR anchor extraction skipped:", ocrErr);
       }
       setStudentAnchors(anchors);
+
+      const expectedQuestions = Array.from(
+        new Set(teacherAnchors.map((a) => a.questionNumber))
+      ).sort((a, b) => a - b);
+      const teacherOcrHints = formatAnchorsForPrompt(teacherAnchors);
       const ocrHints = formatAnchorsForPrompt(anchors);
 
       const response = await fetch("/api/grade", {
@@ -328,6 +339,9 @@ export default function HomePage() {
           marksPerQuestion: validMarks,
           hasOcrAnchors: anchors.length >= 2,
           ocrHints: ocrHints || undefined,
+          expectedQuestions:
+            expectedQuestions.length > 0 ? expectedQuestions : undefined,
+          teacherOcrHints: teacherOcrHints || undefined,
         }),
       });
 

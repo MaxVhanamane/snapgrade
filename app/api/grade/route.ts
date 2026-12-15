@@ -23,26 +23,17 @@ const GROQ_MAX_IMAGES_PER_REQUEST = 3;
 const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
-const TeacherWithTextSchema = TeacherAnswerSchema.extend({
-  markedText: z.string().nullable().optional(),
-});
-
 const TeacherExtractionSchema = z.object({
-  answers: z.array(TeacherWithTextSchema),
-});
-
-const StudentWithTextSchema = StudentResponseSchema.extend({
-  markedText: z.string().nullable().optional(),
+  answers: z.array(TeacherAnswerSchema),
 });
 
 const StudentExtractionSchema = z.object({
-  responses: z.array(StudentWithTextSchema),
+  responses: z.array(StudentResponseSchema),
 });
 
 const GroqStudentNoCoordsItemSchema = z.object({
   pageIndex: z.number().int().min(0),
   questionNumber: z.number().int().positive(),
-  markedText: z.string().nullable().optional(),
   selectedOption: z.string().nullable(),
   status: z.enum(["answered", "unanswered", "ambiguous"]),
 });
@@ -76,12 +67,6 @@ const geminiTeacherSchema: Schema = {
             type: Type.INTEGER,
             description: "Exact printed 1-based question number on the sheet.",
           },
-          markedText: {
-            type: Type.STRING,
-            nullable: true,
-            description:
-              "Short exact text printed beside the marked option (or null if only letters exist).",
-          },
           correctOption: {
             type: Type.STRING,
             description:
@@ -94,12 +79,7 @@ const geminiTeacherSchema: Schema = {
               "high if the mark is clear; low if faint, smudged, or uncertain.",
           },
         },
-        required: [
-          "questionNumber",
-          "markedText",
-          "correctOption",
-          "confidence",
-        ],
+        required: ["questionNumber", "correctOption", "confidence"],
       },
     },
   },
@@ -124,12 +104,6 @@ const geminiStudentSchema: Schema = {
             type: Type.INTEGER,
             description: "Exact printed 1-based question number on the sheet.",
           },
-          markedText: {
-            type: Type.STRING,
-            nullable: true,
-            description:
-              "Short exact option text printed on the ticked line (or null if unanswered/ambiguous/letters-only).",
-          },
           selectedOption: {
             type: Type.STRING,
             nullable: true,
@@ -145,7 +119,7 @@ const geminiStudentSchema: Schema = {
           box_2d: {
             type: Type.ARRAY,
             description:
-              "Normalized [ymin, xmin, ymax, xmax] bounding box (0..1000) enclosing the question number/header line on that page.",
+              "Normalized [ymin, xmin, ymax, xmax] bounding box (0..1000) enclosing the question's numbered header line on that page.",
             items: {
               type: Type.INTEGER,
             },
@@ -154,7 +128,6 @@ const geminiStudentSchema: Schema = {
         required: [
           "pageIndex",
           "questionNumber",
-          "markedText",
           "selectedOption",
           "status",
           "box_2d",
@@ -179,16 +152,10 @@ const groqTeacherJsonSchema = {
           additionalProperties: false,
           properties: {
             questionNumber: { type: "integer" },
-            markedText: { type: ["string", "null"] },
             correctOption: { type: "string" },
             confidence: { type: "string", enum: ["high", "low"] },
           },
-          required: [
-            "questionNumber",
-            "markedText",
-            "correctOption",
-            "confidence",
-          ],
+          required: ["questionNumber", "correctOption", "confidence"],
         },
       },
     },
@@ -211,7 +178,6 @@ const groqStudentNoCoordsJsonSchema = {
           properties: {
             pageIndex: { type: "integer" },
             questionNumber: { type: "integer" },
-            markedText: { type: ["string", "null"] },
             selectedOption: { type: ["string", "null"] },
             status: {
               type: "string",
@@ -221,7 +187,6 @@ const groqStudentNoCoordsJsonSchema = {
           required: [
             "pageIndex",
             "questionNumber",
-            "markedText",
             "selectedOption",
             "status",
           ],
@@ -247,7 +212,6 @@ const groqStudentWithCoordsJsonSchema = {
           properties: {
             pageIndex: { type: "integer" },
             questionNumber: { type: "integer" },
-            markedText: { type: ["string", "null"] },
             selectedOption: { type: ["string", "null"] },
             status: {
               type: "string",
@@ -261,7 +225,6 @@ const groqStudentWithCoordsJsonSchema = {
           required: [
             "pageIndex",
             "questionNumber",
-            "markedText",
             "selectedOption",
             "status",
             "ymin",
@@ -356,16 +319,36 @@ function buildGroqParts(
   return parts;
 }
 
-function buildTeacherPrompt(): string {
-  return [
+function buildTeacherPrompt(
+  expectedQuestions?: number[],
+  teacherOcrHints?: string
+): string {
+  const lines = [
     "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Teacher Answer Key.",
     "Pages may be uploaded in ANY or RANDOM order; always read the exact printed questionNumber on the sheet.",
-    "Inspect every question one by one from top to bottom:",
-    "1) Find the checkmark/tick (✓), circle, filled bubble, or underline.",
-    "2) For a checkmark (✓), locate its bottom V-vertex (NOT its upward-slanting tail) to see which option line (A, B, C, D, or E) it marks.",
-    "3) First read the short text printed on that marked option line into markedText (or null if only letters exist), then record its exact uppercase letter as correctOption.",
-    "Return sorted ascending by questionNumber.",
-  ].join(" ");
+    "CRITICAL MARK-ALIGNMENT RULE: On horizontal option rows (e.g., `A) ...  ✓ B) ...`), a checkmark (`✓`) placed immediately to the LEFT of `B)` marks option `B`, NOT `A`. On vertical option lists, locate the bottom V-vertex of the checkmark (not the upward tail). Always match each tick, checkmark, circle, or underline to the option letter it sits directly in front of or directly on.",
+  ];
+
+  if (expectedQuestions && expectedQuestions.length > 0) {
+    lines.push(
+      `REQUIRED COMPLETENESS: You MUST return ${expectedQuestions.length} entries in 'answers'—one for EVERY question number in [${expectedQuestions.join(", ")}]. Do NOT skip any question.`
+    );
+  } else {
+    lines.push(
+      "Inspect every single numbered question from top to bottom on every page—do NOT skip any question."
+    );
+  }
+
+  if (teacherOcrHints && teacherOcrHints.trim().length > 0) {
+    lines.push(
+      `Printed Question & Option Layout:\n${teacherOcrHints.trim()}`
+    );
+  }
+
+  lines.push(
+    "Return questionNumber, uppercase correctOption ('A'..'E'), and confidence ('high'|'low'), sorted ascending by questionNumber."
+  );
+  return lines.join(" ");
 }
 
 function buildStudentPrompt(
@@ -375,18 +358,15 @@ function buildStudentPrompt(
 ): string {
   const lines = [
     "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Student Answer Sheet.",
-    `Extract an entry for EVERY expected question number: [${expectedQuestionNumbers.join(", ")}].`,
+    `REQUIRED COMPLETENESS: You MUST return ${expectedQuestionNumbers.length} entries in 'responses'—one for EVERY question number in [${expectedQuestionNumbers.join(", ")}]. Do NOT skip any question.`,
     "Pages may be uploaded in ANY or RANDOM order; always use the exact printed questionNumber and 0-based pageIndex label.",
-    "For each question, carefully check all options (A, B, C, D, E):",
-    "1) For a checkmark (✓), look at the bottom V-vertex (NOT the upward tail) to confirm which option line is marked.",
-    "2) If 1 option is marked: copy the short option text on that line into markedText (or null if letters-only), set status='answered', and set selectedOption='A'..'E'.",
-    "3) If NO option is marked: set markedText=null, status='unanswered', selectedOption=null.",
-    "4) If multiple options are marked or overwritten: set markedText=null, status='ambiguous', selectedOption=null.",
+    "CRITICAL MARK-ALIGNMENT RULE: On horizontal option rows (e.g., `A) ...  ✓ B) ...`), a checkmark (`✓`) placed immediately to the LEFT of `B)` marks option `B`, NOT `A`. On vertical option lists, locate the bottom V-vertex of the checkmark (not the upward tail).",
+    "For each question: set status='answered' and selectedOption='A'..'E' if exactly 1 option is marked; status='unanswered' and selectedOption=null if NO option is marked; status='ambiguous' and selectedOption=null if multiple options are marked or overwritten.",
   ];
 
   if (ocrHints && ocrHints.trim().length > 0) {
     lines.push(
-      `OCR Option Reference (use this to verify which letter matches the text you see ticked on blurry photos):\n${ocrHints.trim()}`
+      `Printed Question & Option Layout:\n${ocrHints.trim()}`
     );
   }
 
@@ -402,70 +382,6 @@ function buildStudentPrompt(
 
   lines.push("Return responses sorted ascending by questionNumber.");
   return lines.join(" ");
-}
-
-/**
- * Parses OCR hint lines ("P0 Q1: A=\"N m/kg\" | B=\"N m^2/kg^2\"") and
- * verifies/repairs rare VLM letter slips when markedText uniquely matches
- * a single option's printed text.
- */
-function parseOcrHintsMap(
-  ocrHints?: string
-): Map<number, Record<string, string>> {
-  const map = new Map<number, Record<string, string>>();
-  if (!ocrHints) return map;
-
-  for (const line of ocrHints.split("\n")) {
-    const qMatch = /\bQ(\d+):\s*(.+)$/.exec(line.trim());
-    if (!qMatch) continue;
-    const qNum = Number(qMatch[1]);
-    const opts: Record<string, string> = {};
-    const optRe = /([A-E])="([^"]+)"/g;
-    let m: RegExpExecArray | null;
-    while ((m = optRe.exec(qMatch[2])) !== null) {
-      opts[m[1]] = m[2].toLowerCase().trim();
-    }
-    if (Object.keys(opts).length > 0) {
-      map.set(qNum, opts);
-    }
-  }
-  return map;
-}
-
-function reconcileOptionWithMarkedText(
-  questionNumber: number,
-  selectedOption: string | null,
-  markedText: string | null | undefined,
-  hintsMap: Map<number, Record<string, string>>
-): string | null {
-  if (!selectedOption || !markedText) return selectedOption;
-  const qOpts = hintsMap.get(questionNumber);
-  if (!qOpts) return selectedOption;
-
-  const cleanMarked = markedText.toLowerCase().replace(/^[\(\[]?[a-e][\)\].:\s]+/i, "").trim();
-  if (cleanMarked.length < 3) return selectedOption;
-
-  const currentOptText = qOpts[selectedOption.trim().toUpperCase()];
-  if (
-    currentOptText &&
-    (currentOptText.includes(cleanMarked) || cleanMarked.includes(currentOptText))
-  ) {
-    return selectedOption;
-  }
-
-  // Check if markedText uniquely matches another option's text
-  const matchingLetters = Object.entries(qOpts)
-    .filter(
-      ([, optText]) =>
-        optText.length >= 3 &&
-        (optText.includes(cleanMarked) || cleanMarked.includes(optText))
-    )
-    .map(([letter]) => letter);
-
-  if (matchingLetters.length === 1) {
-    return matchingLetters[0];
-  }
-  return selectedOption;
 }
 
 function isRetryableModelError(err: unknown): boolean {
@@ -533,6 +449,7 @@ async function callGeminiStructured<T>(
           contents: [{ role: "user", parts }],
           config: {
             temperature: 0,
+            seed: 42,
             responseMimeType: "application/json",
             responseSchema,
           },
@@ -584,6 +501,7 @@ async function callGroqStructured<T>(
         const requestBody: Record<string, unknown> = {
           model,
           temperature: 0,
+          seed: 42,
           max_completion_tokens: maxCompletionTokens,
           messages: [{ role: "user", content }],
           response_format: {
@@ -688,47 +606,90 @@ function chunkArray<T>(items: T[], size: number): T[][] {
   return chunks;
 }
 
+function mergeTeacherAnswers(
+  existing: TeacherAnswer[],
+  incoming: TeacherAnswer[]
+): TeacherAnswer[] {
+  const map = new Map<number, TeacherAnswer>();
+  for (const a of existing) {
+    map.set(a.questionNumber, a);
+  }
+  for (const a of incoming) {
+    if (!map.has(a.questionNumber)) {
+      map.set(a.questionNumber, a);
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => a.questionNumber - b.questionNumber
+  );
+}
+
+function mergeStudentResponses(
+  existing: StudentResponse[],
+  incoming: StudentResponse[]
+): StudentResponse[] {
+  const map = new Map<number, StudentResponse>();
+  for (const r of existing) {
+    map.set(r.questionNumber, r);
+  }
+  for (const r of incoming) {
+    const prev = map.get(r.questionNumber);
+    if (!prev || (prev.status === "unanswered" && r.status !== "unanswered")) {
+      map.set(r.questionNumber, r);
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => a.questionNumber - b.questionNumber
+  );
+}
+
 async function extractWithGemini(
   apiKey: string,
   teacherImages: string[],
   studentImages: string[],
+  expectedQuestions?: number[],
+  teacherOcrHints?: string,
   ocrHints?: string
 ): Promise<{
   answers: TeacherAnswer[];
   responses: StudentResponse[];
   modelUsed: string;
 }> {
-  const hintsMap = parseOcrHintsMap(ocrHints);
-
   const teacherResult = await callGeminiStructured(
     apiKey,
     [
-      { text: buildTeacherPrompt() },
+      { text: buildTeacherPrompt(expectedQuestions, teacherOcrHints) },
       ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
     ],
     geminiTeacherSchema,
     TeacherExtractionSchema
   );
 
-  if (teacherResult.data.answers.length === 0) {
+  let answers = teacherResult.data.answers;
+
+  if (expectedQuestions && expectedQuestions.length > 0) {
+    const seen = new Set(answers.map((a) => a.questionNumber));
+    const missing = expectedQuestions.filter((n) => !seen.has(n));
+    if (missing.length > 0) {
+      const repair = await callGeminiStructured(
+        apiKey,
+        [
+          { text: buildTeacherPrompt(missing, teacherOcrHints) },
+          ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
+        ],
+        geminiTeacherSchema,
+        TeacherExtractionSchema
+      );
+      answers = mergeTeacherAnswers(answers, repair.data.answers);
+    }
+  }
+
+  if (answers.length === 0) {
     throw new Error("NO_TEACHER_ANSWERS");
   }
 
-  const normalizedTeacherAnswers: TeacherAnswer[] =
-    teacherResult.data.answers.map((a) => ({
-      questionNumber: a.questionNumber,
-      correctOption:
-        reconcileOptionWithMarkedText(
-          a.questionNumber,
-          a.correctOption,
-          a.markedText,
-          hintsMap
-        ) ?? a.correctOption,
-      confidence: a.confidence,
-    }));
-
   const expectedNumbers = Array.from(
-    new Set(normalizedTeacherAnswers.map((a) => a.questionNumber))
+    new Set(answers.map((a) => a.questionNumber))
   ).sort((a, b) => a - b);
 
   const studentResult = await callGeminiStructured(
@@ -741,26 +702,25 @@ async function extractWithGemini(
     StudentExtractionSchema
   );
 
-  const normalizedStudentResponses: StudentResponse[] =
-    studentResult.data.responses.map((r) => ({
-      pageIndex: r.pageIndex,
-      questionNumber: r.questionNumber,
-      selectedOption:
-        r.status === "answered"
-          ? reconcileOptionWithMarkedText(
-              r.questionNumber,
-              r.selectedOption,
-              r.markedText,
-              hintsMap
-            )
-          : r.selectedOption,
-      status: r.status,
-      box_2d: r.box_2d,
-    }));
+  let responses = studentResult.data.responses;
+  const seenStudent = new Set(responses.map((r) => r.questionNumber));
+  const missingStudent = expectedNumbers.filter((n) => !seenStudent.has(n));
+  if (missingStudent.length > 0) {
+    const repairStudent = await callGeminiStructured(
+      apiKey,
+      [
+        { text: buildStudentPrompt(missingStudent, "box2d", ocrHints) },
+        ...buildGeminiParts(studentImages, "Student Answer Sheet"),
+      ],
+      geminiStudentSchema,
+      StudentExtractionSchema
+    );
+    responses = mergeStudentResponses(responses, repairStudent.data.responses);
+  }
 
   return {
-    answers: normalizedTeacherAnswers,
-    responses: normalizedStudentResponses,
+    answers,
+    responses,
     modelUsed: studentResult.modelUsed,
   };
 }
@@ -770,44 +730,67 @@ async function extractWithGroq(
   teacherImages: string[],
   studentImages: string[],
   hasOcrAnchors: boolean,
+  expectedQuestions?: number[],
+  teacherOcrHints?: string,
   ocrHints?: string
 ): Promise<{
   answers: TeacherAnswer[];
   responses: StudentResponse[];
   modelUsed: string;
 }> {
-  const hintsMap = parseOcrHintsMap(ocrHints);
-
-  // Call 1: Teacher Answer Key ONLY
+  // Call 1: Teacher Answer Key ONLY (compact schema -> ~120 tokens for 10 questions)
   const teacherBatches = chunkArray(teacherImages, GROQ_MAX_IMAGES_PER_REQUEST);
-  const allTeacherAnswers: TeacherAnswer[] = [];
+  let allTeacherAnswers: TeacherAnswer[] = [];
   let modelUsed = "";
+
+  const perTeacherBatchMax = expectedQuestions?.length
+    ? Math.min(360, Math.max(180, Math.ceil(expectedQuestions.length / teacherBatches.length) * 18 + 60))
+    : 320;
 
   for (let b = 0; b < teacherBatches.length; b++) {
     const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
     const batchResult = await callGroqStructured(
       apiKey,
       [
-        { type: "text", text: buildTeacherPrompt() },
+        {
+          type: "text",
+          text: buildTeacherPrompt(
+            teacherBatches.length === 1 ? expectedQuestions : undefined,
+            teacherOcrHints
+          ),
+        },
         ...buildGroqParts(teacherBatches[b], "Teacher Answer Key", offset),
       ],
       groqTeacherJsonSchema,
       TeacherExtractionSchema,
-      320
+      perTeacherBatchMax
     );
     modelUsed = batchResult.modelUsed;
-    for (const a of batchResult.data.answers) {
-      allTeacherAnswers.push({
-        questionNumber: a.questionNumber,
-        correctOption:
-          reconcileOptionWithMarkedText(
-            a.questionNumber,
-            a.correctOption,
-            a.markedText,
-            hintsMap
-          ) ?? a.correctOption,
-        confidence: a.confidence,
-      });
+    allTeacherAnswers = mergeTeacherAnswers(
+      allTeacherAnswers,
+      batchResult.data.answers
+    );
+  }
+
+  // Targeted repair if Groq skipped any OCR-known teacher question
+  if (expectedQuestions && expectedQuestions.length > 0) {
+    const seen = new Set(allTeacherAnswers.map((a) => a.questionNumber));
+    const missing = expectedQuestions.filter((n) => !seen.has(n));
+    if (missing.length > 0 && teacherBatches.length === 1) {
+      const repair = await callGroqStructured(
+        apiKey,
+        [
+          { type: "text", text: buildTeacherPrompt(missing, teacherOcrHints) },
+          ...buildGroqParts(teacherBatches[0], "Teacher Answer Key", 0),
+        ],
+        groqTeacherJsonSchema,
+        TeacherExtractionSchema,
+        Math.min(240, missing.length * 20 + 60)
+      );
+      allTeacherAnswers = mergeTeacherAnswers(
+        allTeacherAnswers,
+        repair.data.answers
+      );
     }
   }
 
@@ -821,17 +804,17 @@ async function extractWithGroq(
 
   // Call 2: Student Answer Sheet ONLY
   const studentBatches = chunkArray(studentImages, GROQ_MAX_IMAGES_PER_REQUEST);
-  const allStudentResponses: StudentResponse[] = [];
+  let allStudentResponses: StudentResponse[] = [];
 
   for (let b = 0; b < studentBatches.length; b++) {
     const offset = b * GROQ_MAX_IMAGES_PER_REQUEST;
 
     if (hasOcrAnchors) {
       const maxTokens = Math.min(
-        560,
+        420,
         Math.max(
-          300,
-          Math.ceil(expectedNumbers.length / studentBatches.length) * 32 + 80
+          220,
+          Math.ceil(expectedNumbers.length / studentBatches.length) * 22 + 60
         )
       );
       const batchResult = await callGroqStructured(
@@ -849,39 +832,34 @@ async function extractWithGroq(
       );
       modelUsed = batchResult.modelUsed;
 
-      for (const item of batchResult.data.responses) {
-        const validPageIndex =
-          item.pageIndex >= offset &&
-          item.pageIndex < offset + studentBatches[b].length
-            ? item.pageIndex
-            : offset +
-              Math.max(
-                0,
-                Math.min(studentBatches[b].length - 1, item.pageIndex)
-              );
+      const mapped: StudentResponse[] = batchResult.data.responses.map(
+        (item) => {
+          const validPageIndex =
+            item.pageIndex >= offset &&
+            item.pageIndex < offset + studentBatches[b].length
+              ? item.pageIndex
+              : offset +
+                Math.max(
+                  0,
+                  Math.min(studentBatches[b].length - 1, item.pageIndex)
+                );
 
-        allStudentResponses.push({
-          pageIndex: validPageIndex,
-          questionNumber: item.questionNumber,
-          selectedOption:
-            item.status === "answered"
-              ? reconcileOptionWithMarkedText(
-                  item.questionNumber,
-                  item.selectedOption,
-                  item.markedText,
-                  hintsMap
-                )
-              : item.selectedOption,
-          status: item.status,
-          box_2d: [0, 0, 0, 0],
-        });
-      }
+          return {
+            pageIndex: validPageIndex,
+            questionNumber: item.questionNumber,
+            selectedOption: item.selectedOption,
+            status: item.status,
+            box_2d: [0, 0, 0, 0],
+          };
+        }
+      );
+      allStudentResponses = mergeStudentResponses(allStudentResponses, mapped);
     } else {
       const maxTokens = Math.min(
-        660,
+        620,
         Math.max(
-          420,
-          Math.ceil(expectedNumbers.length / studentBatches.length) * 44 + 80
+          380,
+          Math.ceil(expectedNumbers.length / studentBatches.length) * 38 + 60
         )
       );
       const batchResult = await callGroqStructured(
@@ -899,32 +877,98 @@ async function extractWithGroq(
       );
       modelUsed = batchResult.modelUsed;
 
-      for (const item of batchResult.data.responses) {
-        const validPageIndex =
-          item.pageIndex >= offset &&
-          item.pageIndex < offset + studentBatches[b].length
-            ? item.pageIndex
-            : offset +
-              Math.max(
-                0,
-                Math.min(studentBatches[b].length - 1, item.pageIndex)
-              );
+      const mapped: StudentResponse[] = batchResult.data.responses.map(
+        (item) => {
+          const validPageIndex =
+            item.pageIndex >= offset &&
+            item.pageIndex < offset + studentBatches[b].length
+              ? item.pageIndex
+              : offset +
+                Math.max(
+                  0,
+                  Math.min(studentBatches[b].length - 1, item.pageIndex)
+                );
 
-        allStudentResponses.push({
-          pageIndex: validPageIndex,
-          questionNumber: item.questionNumber,
-          selectedOption:
-            item.status === "answered"
-              ? reconcileOptionWithMarkedText(
-                  item.questionNumber,
-                  item.selectedOption,
-                  item.markedText,
-                  hintsMap
-                )
-              : item.selectedOption,
-          status: item.status,
-          box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
-        });
+          return {
+            pageIndex: validPageIndex,
+            questionNumber: item.questionNumber,
+            selectedOption: item.selectedOption,
+            status: item.status,
+            box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
+          };
+        }
+      );
+      allStudentResponses = mergeStudentResponses(allStudentResponses, mapped);
+    }
+  }
+
+  // Targeted repair if Groq skipped any student question on a single-batch sheet
+  if (studentBatches.length === 1) {
+    const seenStudent = new Set(
+      allStudentResponses.map((r) => r.questionNumber)
+    );
+    const missingStudent = expectedNumbers.filter((n) => !seenStudent.has(n));
+    if (missingStudent.length > 0) {
+      if (hasOcrAnchors) {
+        const repair = await callGroqStructured(
+          apiKey,
+          [
+            {
+              type: "text",
+              text: buildStudentPrompt(missingStudent, "none", ocrHints),
+            },
+            ...buildGroqParts(studentBatches[0], "Student Answer Sheet", 0),
+          ],
+          groqStudentNoCoordsJsonSchema,
+          GroqStudentNoCoordsSchema,
+          Math.min(260, missingStudent.length * 24 + 60)
+        );
+        const mappedRepair: StudentResponse[] = repair.data.responses.map(
+          (item) => ({
+            pageIndex: Math.max(
+              0,
+              Math.min(studentBatches[0].length - 1, item.pageIndex)
+            ),
+            questionNumber: item.questionNumber,
+            selectedOption: item.selectedOption,
+            status: item.status,
+            box_2d: [0, 0, 0, 0],
+          })
+        );
+        allStudentResponses = mergeStudentResponses(
+          allStudentResponses,
+          mappedRepair
+        );
+      } else {
+        const repair = await callGroqStructured(
+          apiKey,
+          [
+            {
+              type: "text",
+              text: buildStudentPrompt(missingStudent, "named", ocrHints),
+            },
+            ...buildGroqParts(studentBatches[0], "Student Answer Sheet", 0),
+          ],
+          groqStudentWithCoordsJsonSchema,
+          GroqStudentWithCoordsSchema,
+          Math.min(340, missingStudent.length * 40 + 60)
+        );
+        const mappedRepair: StudentResponse[] = repair.data.responses.map(
+          (item) => ({
+            pageIndex: Math.max(
+              0,
+              Math.min(studentBatches[0].length - 1, item.pageIndex)
+            ),
+            questionNumber: item.questionNumber,
+            selectedOption: item.selectedOption,
+            status: item.status,
+            box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
+          })
+        );
+        allStudentResponses = mergeStudentResponses(
+          allStudentResponses,
+          mappedRepair
+        );
       }
     }
   }
@@ -1051,6 +1095,8 @@ export async function POST(request: Request) {
       marksPerQuestion,
       hasOcrAnchors,
       ocrHints,
+      expectedQuestions,
+      teacherOcrHints,
     } = parsedRequest.data;
 
     let answers: TeacherAnswer[];
@@ -1074,6 +1120,8 @@ export async function POST(request: Request) {
         teacherImages,
         studentImages,
         Boolean(hasOcrAnchors),
+        expectedQuestions,
+        teacherOcrHints,
         ocrHints
       ));
     } else {
@@ -1092,6 +1140,8 @@ export async function POST(request: Request) {
         geminiKey,
         teacherImages,
         studentImages,
+        expectedQuestions,
+        teacherOcrHints,
         ocrHints
       ));
     }
