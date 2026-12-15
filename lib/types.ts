@@ -49,6 +49,7 @@ export const GradeRequestSchema = z.object({
     .positive("Marks per question must be greater than 0.")
     .max(100, "Marks per question cannot exceed 100."),
   hasOcrAnchors: z.boolean().optional(),
+  ocrHints: z.string().max(6000).optional(),
 });
 export type GradeRequest = z.infer<typeof GradeRequestSchema>;
 
@@ -64,6 +65,7 @@ export interface GradedQuestion {
   marksAwarded: number;
   maxMarks: number;
   overridden?: boolean;
+  anchored?: boolean;
 }
 
 export interface GradingSummary {

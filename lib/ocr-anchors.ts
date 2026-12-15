@@ -23,10 +23,11 @@ export interface QuestionAnchor {
   headerBox: BoundingBox; // [ymin, xmin, ymax, xmax] 0..1000
   optionsAreaBox: BoundingBox; // [ymin, xmin, ymax, xmax] 0..1000
   optionBoxes: Record<string, BoundingBox>; // "A" -> [ymin, xmin, ymax, xmax]
+  optionTexts: Record<string, string>; // "A" -> option text snippet
 }
 
 const QUESTION_HEADER_RE =
-  /^(?:Q\.?\s*|Question\s*)?(\d{1,3})\s*(?:[.):\-]\s+|\s+)(.+)$/i;
+  /^(?:Q\.?\s*|Question\s*)?(\d{1,3})\s*(?:[.):,\-]\s+|\s+)(.+)$/i;
 const QUESTION_ONLY_NUM_RE = /^(?:Q\.?\s*)?(\d{1,3})[.):]?$/i;
 const VERTICAL_OPTION_RE =
   /^\s*[\(\[]?\s*([A-E])\s*[\)\].:\-]\s*(.*)$/i;
@@ -52,7 +53,8 @@ function normalizeBbox(
 }
 
 function matchQuestionHeader(line: OcrLineBox): number | null {
-  const text = line.text.trim();
+  // Strip common camera-edge OCR noise like leading pipes or bullets
+  const text = line.text.trim().replace(/^[|•·\-—]+\s*/, "");
   if (!text) return null;
   // Never confuse an option line like "(A) 10 kg" with a question header
   if (/^[\(\[]?[A-E][\)\].:\-]/i.test(text)) return null;
@@ -60,14 +62,13 @@ function matchQuestionHeader(line: OcrLineBox): number | null {
   const fullMatch = QUESTION_HEADER_RE.exec(text);
   if (fullMatch) {
     const num = Number(fullMatch[1]);
-    // Guard against decimal numbers like "1.67 kg" (QUESTION_HEADER_RE requires whitespace after punctuation)
     if (Number.isInteger(num) && num >= 1 && num <= 200) {
       return num;
     }
   }
 
   const numOnly = QUESTION_ONLY_NUM_RE.exec(text);
-  if (numOnly && line.x0 < 260) {
+  if (numOnly && line.x0 < 280) {
     const num = Number(numOnly[1]);
     if (Number.isInteger(num) && num >= 1 && num <= 200) {
       return num;
@@ -77,7 +78,10 @@ function matchQuestionHeader(line: OcrLineBox): number | null {
   return null;
 }
 
-function extractInlineOptions(line: OcrLineBox): Record<string, BoundingBox> {
+function extractInlineOptions(line: OcrLineBox): {
+  boxes: Record<string, BoundingBox>;
+  texts: Record<string, string>;
+} {
   const found: Array<{ letter: string; idx: number; box: BoundingBox }> = [];
   for (let i = 0; i < line.words.length; i++) {
     const w = line.words[i].text.trim();
@@ -88,26 +92,44 @@ function extractInlineOptions(line: OcrLineBox): Record<string, BoundingBox> {
         found.push({
           letter,
           idx: i,
-          box: [line.words[i].y0, line.words[i].x0, line.words[i].y1, line.words[i].x1],
+          box: [
+            line.words[i].y0,
+            line.words[i].x0,
+            line.words[i].y1,
+            line.words[i].x1,
+          ],
         });
       }
     }
   }
 
-  if (found.length < 2) return {};
+  if (found.length < 2) return { boxes: {}, texts: {} };
 
-  const result: Record<string, BoundingBox> = {};
+  const boxes: Record<string, BoundingBox> = {};
+  const texts: Record<string, string> = {};
+
   for (let k = 0; k < found.length; k++) {
     const curr = found[k];
     const next = found[k + 1];
-    // Span horizontally from the option letter to just before the next option letter (or line end)
-    const rightWordIdx = next ? Math.max(curr.idx, next.idx - 1) : line.words.length - 1;
+    const rightWordIdx = next
+      ? Math.max(curr.idx, next.idx - 1)
+      : line.words.length - 1;
     const rightX = Math.max(curr.box[3], line.words[rightWordIdx].x1);
     const minY = Math.min(curr.box[0], line.words[rightWordIdx].y0);
     const maxY = Math.max(curr.box[2], line.words[rightWordIdx].y1);
-    result[curr.letter] = [minY, curr.box[1], maxY, rightX];
+    boxes[curr.letter] = [minY, curr.box[1], maxY, rightX];
+
+    const snippet = line.words
+      .slice(curr.idx + 1, rightWordIdx + 1)
+      .map((w) => w.text)
+      .join(" ")
+      .trim()
+      .slice(0, 48);
+    if (snippet) {
+      texts[curr.letter] = snippet;
+    }
   }
-  return result;
+  return { boxes, texts };
 }
 
 function interpolateMissingOptions(
@@ -118,7 +140,6 @@ function interpolateMissingOptions(
   const present = letters.filter((l) => Boolean(optionBoxes[l]));
   if (present.length < 2) return optionBoxes;
 
-  // Check if options are arranged vertically (distinct Y centers)
   const sortedPresent = present
     .map((l) => ({
       letter: l,
@@ -129,7 +150,8 @@ function interpolateMissingOptions(
     .sort((a, b) => a.idx - b.idx);
 
   const isVertical =
-    Math.abs(sortedPresent[sortedPresent.length - 1].cy - sortedPresent[0].cy) > 18;
+    Math.abs(sortedPresent[sortedPresent.length - 1].cy - sortedPresent[0].cy) >
+    18;
   if (!isVertical) return optionBoxes;
 
   const first = sortedPresent[0];
@@ -171,11 +193,14 @@ function parseColumnLines(
     .slice()
     .sort((a, b) => (a.y0 !== b.y0 ? a.y0 - b.y0 : a.x0 - b.x0));
 
-  const headers: Array<{ questionNumber: number; lineIdx: number; line: OcrLineBox }> = [];
+  const headers: Array<{
+    questionNumber: number;
+    lineIdx: number;
+    line: OcrLineBox;
+  }> = [];
   for (let i = 0; i < sorted.length; i++) {
     const qNum = matchQuestionHeader(sorted[i]);
     if (qNum !== null) {
-      // Avoid duplicate same-line/adjacent false triggers
       const prev = headers[headers.length - 1];
       if (!prev || prev.questionNumber !== qNum) {
         headers.push({ questionNumber: qNum, lineIdx: i, line: sorted[i] });
@@ -198,16 +223,16 @@ function parseColumnLines(
     ];
 
     let optionBoxes: Record<string, BoundingBox> = {};
+    let optionTexts: Record<string, string> = {};
 
-    // Check inline options on header or sub-lines first
     for (const line of blockLines) {
       const inline = extractInlineOptions(line);
-      if (Object.keys(inline).length >= 2) {
-        optionBoxes = { ...optionBoxes, ...inline };
+      if (Object.keys(inline.boxes).length >= 2) {
+        optionBoxes = { ...optionBoxes, ...inline.boxes };
+        optionTexts = { ...optionTexts, ...inline.texts };
       }
     }
 
-    // Check vertical single-option lines (skipping header unless inline matched)
     if (Object.keys(optionBoxes).length === 0) {
       for (let li = 1; li < blockLines.length; li++) {
         const line = blockLines[li];
@@ -216,12 +241,15 @@ function parseColumnLines(
           const letter = m[1].toUpperCase();
           if (!optionBoxes[letter]) {
             optionBoxes[letter] = [line.y0, line.x0, line.y1, line.x1];
+            const snippet = m[2].trim().slice(0, 48);
+            if (snippet) {
+              optionTexts[letter] = snippet;
+            }
           }
         }
       }
     }
 
-    // Compute optionsAreaBox spanning all option lines (never the question header unless inline)
     const optionValues = Object.values(optionBoxes);
     let optionsAreaBox: BoundingBox;
     if (optionValues.length > 0) {
@@ -256,6 +284,7 @@ function parseColumnLines(
       headerBox,
       optionsAreaBox,
       optionBoxes,
+      optionTexts,
     });
   }
 
@@ -268,7 +297,6 @@ export function parsePageQuestionAnchors(
 ): QuestionAnchor[] {
   if (lines.length === 0) return [];
 
-  // Detect whether question headers are split into two side-by-side columns
   const headerLines = lines.filter((l) => matchQuestionHeader(l) !== null);
   const leftHeaders = headerLines.filter((l) => l.x0 < 440);
   const rightHeaders = headerLines.filter((l) => l.x0 >= 460);
@@ -285,24 +313,84 @@ export function parsePageQuestionAnchors(
   return parseColumnLines(lines, pageIndex);
 }
 
-async function getImageDimensions(
+/**
+ * Enhances phone camera photos (warm/dim lighting, shadows) into high-contrast
+ * grayscale on an offscreen canvas purely for Tesseract OCR accuracy.
+ */
+async function buildContrastCanvasForOcr(
   dataUrl: string
-): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () =>
-      resolve({
-        width: img.naturalWidth || img.width,
-        height: img.naturalHeight || img.height,
-      });
-    img.onerror = () => reject(new Error("Failed to read image size for OCR."));
-    img.src = dataUrl;
+): Promise<{ canvas: HTMLCanvasElement; width: number; height: number }> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Failed to load image for OCR."));
+    el.src = dataUrl;
   });
+
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { canvas, width, height };
+
+  ctx.drawImage(img, 0, 0, width, height);
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const data = imageData.data;
+
+  // Compute 5th and 85th percentile luminance to stretch paper -> white & ink -> black
+  const hist = new Uint32Array(256);
+  const totalPixels = width * height;
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = Math.round(
+      0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+    );
+    hist[lum]++;
+  }
+
+  let acc = 0;
+  let low = 30;
+  let high = 225;
+  const lowTarget = totalPixels * 0.04;
+  const highTarget = totalPixels * 0.78;
+
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= lowTarget) {
+      low = v;
+      break;
+    }
+  }
+  acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= highTarget) {
+      high = Math.max(low + 30, v);
+      break;
+    }
+  }
+
+  const span = Math.max(1, high - low);
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const stretched = Math.max(
+      0,
+      Math.min(255, Math.round(((lum - low) / span) * 255))
+    );
+    data[i] = stretched;
+    data[i + 1] = stretched;
+    data[i + 2] = stretched;
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+  return { canvas, width, height };
 }
 
 /**
  * Runs client-side Tesseract.js OCR across student sheet pages to extract exact
- * deterministic bounding boxes for every question and option line.
+ * deterministic bounding boxes and option text labels for each question.
  */
 export async function extractStudentAnchorsClient(
   studentImages: string[]
@@ -315,9 +403,10 @@ export async function extractStudentAnchorsClient(
 
   try {
     for (let pageIndex = 0; pageIndex < studentImages.length; pageIndex++) {
-      const dataUrl = studentImages[pageIndex];
-      const { width, height } = await getImageDimensions(dataUrl);
-      const result = await worker.recognize(dataUrl, {}, { blocks: true });
+      const { canvas, width, height } = await buildContrastCanvasForOcr(
+        studentImages[pageIndex]
+      );
+      const result = await worker.recognize(canvas, {}, { blocks: true });
 
       const ocrLines: OcrLineBox[] = [];
       const blocks = result.data.blocks ?? [];
@@ -368,9 +457,32 @@ export async function extractStudentAnchorsClient(
 }
 
 /**
- * Snaps graded questions to deterministic OCR option/question bounding boxes
- * when available, eliminating VLM vertical drift. If OCR missed an isolated
- * question while finding surrounding questions, interpolates between neighbors.
+ * Formats extracted OCR option text into a compact prompt hint so the VLM
+ * avoids misreading blurry camera option letters (A vs B vs C).
+ */
+export function formatAnchorsForPrompt(anchors: QuestionAnchor[]): string {
+  if (anchors.length === 0) return "";
+  const sorted = anchors
+    .slice()
+    .sort((a, b) => a.questionNumber - b.questionNumber);
+
+  const lines: string[] = [];
+  for (const a of sorted) {
+    const opts = Object.entries(a.optionTexts);
+    if (opts.length === 0) continue;
+    const summary = opts
+      .sort(([k1], [k2]) => k1.localeCompare(k2))
+      .map(([letter, text]) => `${letter}="${text}"`)
+      .join(" | ");
+    lines.push(`P${a.pageIndex} Q${a.questionNumber}: ${summary}`);
+  }
+  return lines.join("\n").slice(0, 5500);
+}
+
+/**
+ * Snaps graded questions to deterministic question header bounding boxes
+ * (`1.`, `2.`, ...) so marks align cleanly in front of each question.
+ * Interpolates between neighbors if OCR missed an isolated question.
  */
 export function snapQuestionsToAnchors(
   questions: GradedQuestion[],
@@ -389,23 +501,17 @@ export function snapQuestionsToAnchors(
     const anchor = anchorMap.get(q.questionNumber);
     if (!anchor) return { q, anchored: false };
 
-    const selected = q.selectedOption?.trim().toUpperCase() ?? null;
-    const snappedBox: BoundingBox =
-      (selected && anchor.optionBoxes[selected]) ||
-      anchor.optionsAreaBox ||
-      anchor.headerBox;
-
     return {
       q: {
         ...q,
         pageIndex: anchor.pageIndex,
-        box_2d: snappedBox,
+        box_2d: anchor.headerBox,
+        anchored: true,
       },
       anchored: true,
     };
   });
 
-  // Interpolate any unanchored question between nearest anchored neighbors on the same page
   return firstPass.map((item, idx) => {
     if (item.anchored) return item.q;
 
@@ -431,36 +537,48 @@ export function snapQuestionsToAnchors(
       prevAnchored.pageIndex === nextAnchored.pageIndex
     ) {
       const y0 = Math.round(
-        (prevAnchored.box_2d[2] + nextAnchored.box_2d[0]) / 2 - 12
+        (prevAnchored.box_2d[0] + nextAnchored.box_2d[0]) / 2
       );
-      const y1 = Math.min(980, y0 + 24);
       return {
         ...item.q,
         pageIndex: prevAnchored.pageIndex,
         box_2d: [
           Math.max(10, y0),
           prevAnchored.box_2d[1],
-          Math.max(24, y1),
+          Math.min(980, y0 + 20),
           prevAnchored.box_2d[3],
         ],
+        anchored: true,
       };
     }
 
     if (prevAnchored) {
-      const y0 = Math.min(940, prevAnchored.box_2d[2] + 36);
+      const y0 = Math.min(940, prevAnchored.box_2d[2] + 64);
       return {
         ...item.q,
         pageIndex: prevAnchored.pageIndex,
-        box_2d: [y0, prevAnchored.box_2d[1], Math.min(980, y0 + 24), prevAnchored.box_2d[3]],
+        box_2d: [
+          y0,
+          prevAnchored.box_2d[1],
+          Math.min(980, y0 + 20),
+          prevAnchored.box_2d[3],
+        ],
+        anchored: true,
       };
     }
 
     if (nextAnchored) {
-      const y0 = Math.max(20, nextAnchored.box_2d[0] - 60);
+      const y0 = Math.max(20, nextAnchored.box_2d[0] - 80);
       return {
         ...item.q,
         pageIndex: nextAnchored.pageIndex,
-        box_2d: [y0, nextAnchored.box_2d[1], Math.min(980, y0 + 24), nextAnchored.box_2d[3]],
+        box_2d: [
+          y0,
+          nextAnchored.box_2d[1],
+          Math.min(980, y0 + 20),
+          nextAnchored.box_2d[3],
+        ],
+        anchored: true,
       };
     }
 

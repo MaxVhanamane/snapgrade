@@ -23,17 +23,26 @@ const GROQ_MAX_IMAGES_PER_REQUEST = 3;
 const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
+const TeacherWithTextSchema = TeacherAnswerSchema.extend({
+  markedText: z.string().nullable().optional(),
+});
+
 const TeacherExtractionSchema = z.object({
-  answers: z.array(TeacherAnswerSchema),
+  answers: z.array(TeacherWithTextSchema),
+});
+
+const StudentWithTextSchema = StudentResponseSchema.extend({
+  markedText: z.string().nullable().optional(),
 });
 
 const StudentExtractionSchema = z.object({
-  responses: z.array(StudentResponseSchema),
+  responses: z.array(StudentWithTextSchema),
 });
 
 const GroqStudentNoCoordsItemSchema = z.object({
   pageIndex: z.number().int().min(0),
   questionNumber: z.number().int().positive(),
+  markedText: z.string().nullable().optional(),
   selectedOption: z.string().nullable(),
   status: z.enum(["answered", "unanswered", "ambiguous"]),
 });
@@ -67,6 +76,12 @@ const geminiTeacherSchema: Schema = {
             type: Type.INTEGER,
             description: "Exact printed 1-based question number on the sheet.",
           },
+          markedText: {
+            type: Type.STRING,
+            nullable: true,
+            description:
+              "Short exact text printed beside the marked option (or null if only letters exist).",
+          },
           correctOption: {
             type: Type.STRING,
             description:
@@ -79,7 +94,12 @@ const geminiTeacherSchema: Schema = {
               "high if the mark is clear; low if faint, smudged, or uncertain.",
           },
         },
-        required: ["questionNumber", "correctOption", "confidence"],
+        required: [
+          "questionNumber",
+          "markedText",
+          "correctOption",
+          "confidence",
+        ],
       },
     },
   },
@@ -104,6 +124,12 @@ const geminiStudentSchema: Schema = {
             type: Type.INTEGER,
             description: "Exact printed 1-based question number on the sheet.",
           },
+          markedText: {
+            type: Type.STRING,
+            nullable: true,
+            description:
+              "Short exact option text printed on the ticked line (or null if unanswered/ambiguous/letters-only).",
+          },
           selectedOption: {
             type: Type.STRING,
             nullable: true,
@@ -119,7 +145,7 @@ const geminiStudentSchema: Schema = {
           box_2d: {
             type: Type.ARRAY,
             description:
-              "Normalized [ymin, xmin, ymax, xmax] bounding box (0..1000) tightly enclosing the student's marked option on that page, or the question row's option area if unanswered/ambiguous.",
+              "Normalized [ymin, xmin, ymax, xmax] bounding box (0..1000) enclosing the question number/header line on that page.",
             items: {
               type: Type.INTEGER,
             },
@@ -128,6 +154,7 @@ const geminiStudentSchema: Schema = {
         required: [
           "pageIndex",
           "questionNumber",
+          "markedText",
           "selectedOption",
           "status",
           "box_2d",
@@ -152,10 +179,16 @@ const groqTeacherJsonSchema = {
           additionalProperties: false,
           properties: {
             questionNumber: { type: "integer" },
+            markedText: { type: ["string", "null"] },
             correctOption: { type: "string" },
             confidence: { type: "string", enum: ["high", "low"] },
           },
-          required: ["questionNumber", "correctOption", "confidence"],
+          required: [
+            "questionNumber",
+            "markedText",
+            "correctOption",
+            "confidence",
+          ],
         },
       },
     },
@@ -178,6 +211,7 @@ const groqStudentNoCoordsJsonSchema = {
           properties: {
             pageIndex: { type: "integer" },
             questionNumber: { type: "integer" },
+            markedText: { type: ["string", "null"] },
             selectedOption: { type: ["string", "null"] },
             status: {
               type: "string",
@@ -187,6 +221,7 @@ const groqStudentNoCoordsJsonSchema = {
           required: [
             "pageIndex",
             "questionNumber",
+            "markedText",
             "selectedOption",
             "status",
           ],
@@ -212,6 +247,7 @@ const groqStudentWithCoordsJsonSchema = {
           properties: {
             pageIndex: { type: "integer" },
             questionNumber: { type: "integer" },
+            markedText: { type: ["string", "null"] },
             selectedOption: { type: ["string", "null"] },
             status: {
               type: "string",
@@ -225,6 +261,7 @@ const groqStudentWithCoordsJsonSchema = {
           required: [
             "pageIndex",
             "questionNumber",
+            "markedText",
             "selectedOption",
             "status",
             "ymin",
@@ -323,31 +360,43 @@ function buildTeacherPrompt(): string {
   return [
     "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Teacher Answer Key.",
     "Pages may be uploaded in ANY or RANDOM order; always read the exact printed questionNumber on the sheet.",
-    "Inspect every question carefully from top to bottom. For every checkmark/tick (✓), look at the bottom V-vertex/base of the tick (not the upper upward-slanting tail) to identify which exact option letter (A, B, C, D, or E) is marked.",
-    "Also recognize circles, filled bubbles, or underlines as the marked correctOption.",
-    "Return questionNumber, uppercase correctOption ('A'..'E'), and confidence ('high'|'low'), sorted ascending by questionNumber.",
+    "Inspect every question one by one from top to bottom:",
+    "1) Find the checkmark/tick (✓), circle, filled bubble, or underline.",
+    "2) For a checkmark (✓), locate its bottom V-vertex (NOT its upward-slanting tail) to see which option line (A, B, C, D, or E) it marks.",
+    "3) First read the short text printed on that marked option line into markedText (or null if only letters exist), then record its exact uppercase letter as correctOption.",
+    "Return sorted ascending by questionNumber.",
   ].join(" ");
 }
 
 function buildStudentPrompt(
   expectedQuestionNumbers: number[],
-  coordMode: "none" | "named" | "box2d"
+  coordMode: "none" | "named" | "box2d",
+  ocrHints?: string
 ): string {
   const lines = [
     "You are an expert optical mark recognition (OMR) reader inspecting ONLY a Student Answer Sheet.",
-    `Extract an entry for EVERY expected question number shown on these pages: [${expectedQuestionNumbers.join(", ")}].`,
-    "Pages may be uploaded in ANY or RANDOM order; never renumber sequentially—always use the exact printed questionNumber and the 0-based pageIndex label.",
-    "For every checkmark/tick (✓), look at the bottom V-vertex/base of the tick (not the upper upward-slanting tail) so you identify the exact marked option line (A, B, C, D, or E).",
-    "Set status='answered' and selectedOption='A'..'E' if exactly 1 option is marked; status='unanswered' and selectedOption=null if NO option is marked; status='ambiguous' and selectedOption=null if multiple options are marked or overwritten.",
+    `Extract an entry for EVERY expected question number: [${expectedQuestionNumbers.join(", ")}].`,
+    "Pages may be uploaded in ANY or RANDOM order; always use the exact printed questionNumber and 0-based pageIndex label.",
+    "For each question, carefully check all options (A, B, C, D, E):",
+    "1) For a checkmark (✓), look at the bottom V-vertex (NOT the upward tail) to confirm which option line is marked.",
+    "2) If 1 option is marked: copy the short option text on that line into markedText (or null if letters-only), set status='answered', and set selectedOption='A'..'E'.",
+    "3) If NO option is marked: set markedText=null, status='unanswered', selectedOption=null.",
+    "4) If multiple options are marked or overwritten: set markedText=null, status='ambiguous', selectedOption=null.",
   ];
+
+  if (ocrHints && ocrHints.trim().length > 0) {
+    lines.push(
+      `OCR Option Reference (use this to verify which letter matches the text you see ticked on blurry photos):\n${ocrHints.trim()}`
+    );
+  }
 
   if (coordMode === "named") {
     lines.push(
-      "Also output integer 0..1000 ymin, xmin, ymax, xmax tightly bounding the marked option line (or the option choices area if unanswered/ambiguous)."
+      "Also output integer 0..1000 ymin, xmin, ymax, xmax bounding the question's numbered header line (e.g., '1. What is...')."
     );
   } else if (coordMode === "box2d") {
     lines.push(
-      "Also output box_2d [ymin, xmin, ymax, xmax] (0..1000) tightly bounding the marked option line (or the option choices area if unanswered/ambiguous)."
+      "Also output box_2d [ymin, xmin, ymax, xmax] (0..1000) bounding the question's numbered header line (e.g., '1. What is...')."
     );
   }
 
@@ -355,23 +404,78 @@ function buildStudentPrompt(
   return lines.join(" ");
 }
 
-function isRetryableModelError(err: unknown): boolean {
-  const baseMsg = err instanceof Error ? err.message : String(err);
-  const causeMsg =
-    err instanceof Error && err.cause
-      ? err.cause instanceof Error
-        ? err.cause.message
-        : String(err.cause)
-      : "";
-  const msg = `${baseMsg} ${causeMsg}`.toLowerCase();
+/**
+ * Parses OCR hint lines ("P0 Q1: A=\"N m/kg\" | B=\"N m^2/kg^2\"") and
+ * verifies/repairs rare VLM letter slips when markedText uniquely matches
+ * a single option's printed text.
+ */
+function parseOcrHintsMap(
+  ocrHints?: string
+): Map<number, Record<string, string>> {
+  const map = new Map<number, Record<string, string>>();
+  if (!ocrHints) return map;
 
+  for (const line of ocrHints.split("\n")) {
+    const qMatch = /\bQ(\d+):\s*(.+)$/.exec(line.trim());
+    if (!qMatch) continue;
+    const qNum = Number(qMatch[1]);
+    const opts: Record<string, string> = {};
+    const optRe = /([A-E])="([^"]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = optRe.exec(qMatch[2])) !== null) {
+      opts[m[1]] = m[2].toLowerCase().trim();
+    }
+    if (Object.keys(opts).length > 0) {
+      map.set(qNum, opts);
+    }
+  }
+  return map;
+}
+
+function reconcileOptionWithMarkedText(
+  questionNumber: number,
+  selectedOption: string | null,
+  markedText: string | null | undefined,
+  hintsMap: Map<number, Record<string, string>>
+): string | null {
+  if (!selectedOption || !markedText) return selectedOption;
+  const qOpts = hintsMap.get(questionNumber);
+  if (!qOpts) return selectedOption;
+
+  const cleanMarked = markedText.toLowerCase().replace(/^[\(\[]?[a-e][\)\].:\s]+/i, "").trim();
+  if (cleanMarked.length < 3) return selectedOption;
+
+  const currentOptText = qOpts[selectedOption.trim().toUpperCase()];
+  if (
+    currentOptText &&
+    (currentOptText.includes(cleanMarked) || cleanMarked.includes(currentOptText))
+  ) {
+    return selectedOption;
+  }
+
+  // Check if markedText uniquely matches another option's text
+  const matchingLetters = Object.entries(qOpts)
+    .filter(
+      ([, optText]) =>
+        optText.length >= 3 &&
+        (optText.includes(cleanMarked) || cleanMarked.includes(optText))
+    )
+    .map(([letter]) => letter);
+
+  if (matchingLetters.length === 1) {
+    return matchingLetters[0];
+  }
+  return selectedOption;
+}
+
+function isRetryableModelError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (
     msg.includes("output tokens per minute") ||
     msg.includes("reduce max_tokens")
   ) {
     return false;
   }
-
   return (
     msg.includes("503") ||
     msg.includes("502") ||
@@ -381,13 +485,10 @@ function isRetryableModelError(err: unknown): boolean {
     msg.includes("429") ||
     msg.includes("resource_exhausted") ||
     msg.includes("model_not_found") ||
-    msg.includes("does not exist") ||
-    msg.includes("fetch failed") ||
-    msg.includes("econnreset") ||
-    msg.includes("etimedout") ||
-    msg.includes("socket hang up")
+    msg.includes("does not exist")
   );
 }
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function extractJsonText(raw: string): string {
@@ -590,12 +691,15 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 async function extractWithGemini(
   apiKey: string,
   teacherImages: string[],
-  studentImages: string[]
+  studentImages: string[],
+  ocrHints?: string
 ): Promise<{
   answers: TeacherAnswer[];
   responses: StudentResponse[];
   modelUsed: string;
 }> {
+  const hintsMap = parseOcrHintsMap(ocrHints);
+
   const teacherResult = await callGeminiStructured(
     apiKey,
     [
@@ -610,23 +714,53 @@ async function extractWithGemini(
     throw new Error("NO_TEACHER_ANSWERS");
   }
 
+  const normalizedTeacherAnswers: TeacherAnswer[] =
+    teacherResult.data.answers.map((a) => ({
+      questionNumber: a.questionNumber,
+      correctOption:
+        reconcileOptionWithMarkedText(
+          a.questionNumber,
+          a.correctOption,
+          a.markedText,
+          hintsMap
+        ) ?? a.correctOption,
+      confidence: a.confidence,
+    }));
+
   const expectedNumbers = Array.from(
-    new Set(teacherResult.data.answers.map((a) => a.questionNumber))
+    new Set(normalizedTeacherAnswers.map((a) => a.questionNumber))
   ).sort((a, b) => a - b);
 
   const studentResult = await callGeminiStructured(
     apiKey,
     [
-      { text: buildStudentPrompt(expectedNumbers, "box2d") },
+      { text: buildStudentPrompt(expectedNumbers, "box2d", ocrHints) },
       ...buildGeminiParts(studentImages, "Student Answer Sheet"),
     ],
     geminiStudentSchema,
     StudentExtractionSchema
   );
 
+  const normalizedStudentResponses: StudentResponse[] =
+    studentResult.data.responses.map((r) => ({
+      pageIndex: r.pageIndex,
+      questionNumber: r.questionNumber,
+      selectedOption:
+        r.status === "answered"
+          ? reconcileOptionWithMarkedText(
+              r.questionNumber,
+              r.selectedOption,
+              r.markedText,
+              hintsMap
+            )
+          : r.selectedOption,
+      status: r.status,
+      box_2d: r.box_2d,
+    }));
+
   return {
-    answers: teacherResult.data.answers,
-    responses: studentResult.data.responses,
+    answers: normalizedTeacherAnswers,
+    responses: normalizedStudentResponses,
     modelUsed: studentResult.modelUsed,
   };
 }
@@ -635,13 +769,16 @@ async function extractWithGroq(
   apiKey: string,
   teacherImages: string[],
   studentImages: string[],
-  hasOcrAnchors: boolean
+  hasOcrAnchors: boolean,
+  ocrHints?: string
 ): Promise<{
   answers: TeacherAnswer[];
   responses: StudentResponse[];
   modelUsed: string;
 }> {
-  // Call 1: Teacher Answer Key ONLY (compact schema -> ~140 tokens)
+  const hintsMap = parseOcrHintsMap(ocrHints);
+
+  // Call 1: Teacher Answer Key ONLY
   const teacherBatches = chunkArray(teacherImages, GROQ_MAX_IMAGES_PER_REQUEST);
   const allTeacherAnswers: TeacherAnswer[] = [];
   let modelUsed = "";
@@ -659,7 +796,19 @@ async function extractWithGroq(
       320
     );
     modelUsed = batchResult.modelUsed;
-    allTeacherAnswers.push(...batchResult.data.answers);
+    for (const a of batchResult.data.answers) {
+      allTeacherAnswers.push({
+        questionNumber: a.questionNumber,
+        correctOption:
+          reconcileOptionWithMarkedText(
+            a.questionNumber,
+            a.correctOption,
+            a.markedText,
+            hintsMap
+          ) ?? a.correctOption,
+        confidence: a.confidence,
+      });
+    }
   }
 
   if (allTeacherAnswers.length === 0) {
@@ -671,7 +820,6 @@ async function extractWithGroq(
   ).sort((a, b) => a - b);
 
   // Call 2: Student Answer Sheet ONLY
-  // When client OCR anchors are available, omit coordinate fields to maximize VLM accuracy & keep total OTPM << 1000
   const studentBatches = chunkArray(studentImages, GROQ_MAX_IMAGES_PER_REQUEST);
   const allStudentResponses: StudentResponse[] = [];
 
@@ -681,12 +829,18 @@ async function extractWithGroq(
     if (hasOcrAnchors) {
       const maxTokens = Math.min(
         560,
-        Math.max(300, Math.ceil(expectedNumbers.length / studentBatches.length) * 22 + 60)
+        Math.max(
+          300,
+          Math.ceil(expectedNumbers.length / studentBatches.length) * 32 + 80
+        )
       );
       const batchResult = await callGroqStructured(
         apiKey,
         [
-          { type: "text", text: buildStudentPrompt(expectedNumbers, "none") },
+          {
+            type: "text",
+            text: buildStudentPrompt(expectedNumbers, "none", ocrHints),
+          },
           ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
         ],
         groqStudentNoCoordsJsonSchema,
@@ -698,28 +852,45 @@ async function extractWithGroq(
       for (const item of batchResult.data.responses) {
         const validPageIndex =
           item.pageIndex >= offset &&
-            item.pageIndex < offset + studentBatches[b].length
+          item.pageIndex < offset + studentBatches[b].length
             ? item.pageIndex
             : offset +
-            Math.max(0, Math.min(studentBatches[b].length - 1, item.pageIndex));
+              Math.max(
+                0,
+                Math.min(studentBatches[b].length - 1, item.pageIndex)
+              );
 
         allStudentResponses.push({
           pageIndex: validPageIndex,
           questionNumber: item.questionNumber,
-          selectedOption: item.selectedOption,
+          selectedOption:
+            item.status === "answered"
+              ? reconcileOptionWithMarkedText(
+                  item.questionNumber,
+                  item.selectedOption,
+                  item.markedText,
+                  hintsMap
+                )
+              : item.selectedOption,
           status: item.status,
           box_2d: [0, 0, 0, 0],
         });
       }
     } else {
       const maxTokens = Math.min(
-        780,
-        Math.max(450, Math.ceil(expectedNumbers.length / studentBatches.length) * 36 + 60)
+        660,
+        Math.max(
+          420,
+          Math.ceil(expectedNumbers.length / studentBatches.length) * 44 + 80
+        )
       );
       const batchResult = await callGroqStructured(
         apiKey,
         [
-          { type: "text", text: buildStudentPrompt(expectedNumbers, "named") },
+          {
+            type: "text",
+            text: buildStudentPrompt(expectedNumbers, "named", ocrHints),
+          },
           ...buildGroqParts(studentBatches[b], "Student Answer Sheet", offset),
         ],
         groqStudentWithCoordsJsonSchema,
@@ -731,15 +902,26 @@ async function extractWithGroq(
       for (const item of batchResult.data.responses) {
         const validPageIndex =
           item.pageIndex >= offset &&
-            item.pageIndex < offset + studentBatches[b].length
+          item.pageIndex < offset + studentBatches[b].length
             ? item.pageIndex
             : offset +
-            Math.max(0, Math.min(studentBatches[b].length - 1, item.pageIndex));
+              Math.max(
+                0,
+                Math.min(studentBatches[b].length - 1, item.pageIndex)
+              );
 
         allStudentResponses.push({
           pageIndex: validPageIndex,
           questionNumber: item.questionNumber,
-          selectedOption: item.selectedOption,
+          selectedOption:
+            item.status === "answered"
+              ? reconcileOptionWithMarkedText(
+                  item.questionNumber,
+                  item.selectedOption,
+                  item.markedText,
+                  hintsMap
+                )
+              : item.selectedOption,
           status: item.status,
           box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
         });
@@ -863,8 +1045,13 @@ export async function POST(request: Request) {
       );
     }
 
-    const { teacherImages, studentImages, marksPerQuestion, hasOcrAnchors } =
-      parsedRequest.data;
+    const {
+      teacherImages,
+      studentImages,
+      marksPerQuestion,
+      hasOcrAnchors,
+      ocrHints,
+    } = parsedRequest.data;
 
     let answers: TeacherAnswer[];
     let responses: StudentResponse[];
@@ -886,7 +1073,8 @@ export async function POST(request: Request) {
         groqKey,
         teacherImages,
         studentImages,
-        Boolean(hasOcrAnchors)
+        Boolean(hasOcrAnchors),
+        ocrHints
       ));
     } else {
       const geminiKey = process.env.GEMINI_API_KEY?.trim();
@@ -903,7 +1091,8 @@ export async function POST(request: Request) {
       ({ answers, responses, modelUsed } = await extractWithGemini(
         geminiKey,
         teacherImages,
-        studentImages
+        studentImages,
+        ocrHints
       ));
     }
 

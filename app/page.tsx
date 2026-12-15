@@ -32,6 +32,7 @@ import { generateDemoSheets } from "@/lib/demo-sheets";
 import { recalculateGrading } from "@/lib/grader";
 import {
   extractStudentAnchorsClient,
+  formatAnchorsForPrompt,
   snapQuestionsToAnchors,
   type QuestionAnchor,
 } from "@/lib/ocr-anchors";
@@ -316,6 +317,7 @@ export default function HomePage() {
         console.warn("[SnapGrade] Client OCR anchor extraction skipped:", ocrErr);
       }
       setStudentAnchors(anchors);
+      const ocrHints = formatAnchorsForPrompt(anchors);
 
       const response = await fetch("/api/grade", {
         method: "POST",
@@ -325,6 +327,7 @@ export default function HomePage() {
           studentImages: studentSheet.images,
           marksPerQuestion: validMarks,
           hasOcrAnchors: anchors.length >= 2,
+          ocrHints: ocrHints || undefined,
         }),
       });
 

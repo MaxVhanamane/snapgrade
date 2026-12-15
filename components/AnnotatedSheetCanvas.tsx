@@ -32,7 +32,7 @@ function drawRoundedRect(
   y: number,
   width: number,
   height: number,
-  radius: number,
+  radius: number
 ) {
   const r = Math.min(radius, width / 2, height / 2);
   ctx.beginPath();
@@ -46,10 +46,10 @@ function drawRoundedRect(
 
 function drawScoreStamp(
   ctx: CanvasRenderingContext2D,
-  imgWidth: number,
-  summary: GradingSummary,
+  canvasWidth: number,
+  scale: number,
+  summary: GradingSummary
 ) {
-  const scale = Math.max(0.65, imgWidth / 1100);
   const pad = Math.round(12 * scale);
   const scoreText = `SCORE: ${summary.totalScore} / ${summary.maxScore} (${summary.percentage}%)`;
   const subText = `${summary.correctCount}✓  ${summary.wrongCount}✗  ${summary.unansweredCount} blank  ${summary.ambiguousCount} ambig`;
@@ -64,18 +64,18 @@ function drawScoreStamp(
   const subWidth = ctx.measureText(subText).width;
 
   const boxWidth = Math.min(
-    imgWidth - pad * 2,
-    Math.ceil(Math.max(mainWidth, subWidth) + 30 * scale),
+    canvasWidth - pad * 2,
+    Math.ceil(Math.max(mainWidth, subWidth) + 30 * scale)
   );
   const boxHeight = Math.round(54 * scale);
-  const x = Math.max(pad, imgWidth - boxWidth - pad);
+  const x = Math.max(pad, canvasWidth - boxWidth - pad);
   const y = pad;
 
   const accentColor = summary.percentage >= 50 ? "#16a34a" : "#dc2626";
   const bgTint =
     summary.percentage >= 50
-      ? "rgba(240, 253, 244, 0.94)"
-      : "rgba(254, 242, 242, 0.94)";
+      ? "rgba(240, 253, 244, 0.95)"
+      : "rgba(254, 242, 242, 0.95)";
 
   ctx.shadowColor = "rgba(15, 23, 42, 0.14)";
   ctx.shadowBlur = Math.round(10 * scale);
@@ -90,14 +90,13 @@ function drawScoreStamp(
   ctx.strokeStyle = accentColor;
   ctx.stroke();
 
-  // Left accent bar inside the score banner
   drawRoundedRect(
     ctx,
     x + Math.round(5 * scale),
     y + Math.round(7 * scale),
     Math.round(4 * scale),
     boxHeight - Math.round(14 * scale),
-    Math.round(2 * scale),
+    Math.round(2 * scale)
   );
   ctx.fillStyle = accentColor;
   ctx.fill();
@@ -108,158 +107,153 @@ function drawScoreStamp(
   ctx.fillText(
     scoreText,
     x + Math.round(16 * scale),
-    y + Math.round(9 * scale),
+    y + Math.round(9 * scale)
   );
 
   ctx.fillStyle = "#334155";
   ctx.font = `600 ${subFontSize}px system-ui, -apple-system, sans-serif`;
-  ctx.fillText(subText, x + Math.round(16 * scale), y + Math.round(32 * scale));
+  ctx.fillText(
+    subText,
+    x + Math.round(16 * scale),
+    y + Math.round(32 * scale)
+  );
   ctx.restore();
 }
 
-function drawCheckMarkAnnotation(
+function drawGutterBadge(
   ctx: CanvasRenderingContext2D,
-  anchorX: number,
-  centerY: number,
-  imgWidth: number,
-  imgHeight: number,
-  scale: number,
-  highlighted: boolean,
-) {
-  const pillSize = Math.round(30 * scale);
-  const margin = Math.round(12 * scale);
-  const rightGap = anchorX < imgWidth * 0.72 ? 28 * scale : 10 * scale;
-  const centerX = Math.min(
-    imgWidth - margin - pillSize / 2,
-    Math.max(margin + pillSize / 2, anchorX + pillSize / 2 + rightGap),
-  );
-  const clampedY = Math.max(
-    margin + pillSize / 2,
-    Math.min(imgHeight - margin - pillSize / 2, centerY),
-  );
-
-  const boxX = centerX - pillSize / 2;
-  const boxY = clampedY - pillSize / 2;
-
-  ctx.save();
-  ctx.shadowColor = "rgba(22, 163, 74, 0.22)";
-  ctx.shadowBlur = Math.round(8 * scale);
-  ctx.shadowOffsetY = Math.round(2 * scale);
-
-  // Soft frosted emerald stamp instead of heavy black circle
-  drawRoundedRect(ctx, boxX, boxY, pillSize, pillSize, Math.round(10 * scale));
-  ctx.fillStyle = highlighted
-    ? "rgba(220, 252, 231, 0.98)"
-    : "rgba(236, 253, 245, 0.94)";
-  ctx.fill();
-
-  ctx.shadowColor = "transparent";
-  ctx.lineWidth = highlighted
-    ? Math.max(2, Math.round(2.5 * scale))
-    : Math.max(1.5, Math.round(1.75 * scale));
-  ctx.strokeStyle = "#16a34a";
-  ctx.stroke();
-
-  // Crisp green checkmark ink
-  ctx.strokeStyle = "#15803d";
-  ctx.lineWidth = Math.max(2.5, Math.round(3.5 * scale));
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.beginPath();
-  ctx.moveTo(centerX - 7.5 * scale, clampedY + 0.5 * scale);
-  ctx.lineTo(centerX - 2 * scale, clampedY + 6.5 * scale);
-  ctx.lineTo(centerX + 8.5 * scale, clampedY - 6 * scale);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawWrongAnnotation(
-  ctx: CanvasRenderingContext2D,
-  anchorX: number,
-  centerY: number,
-  imgWidth: number,
-  imgHeight: number,
-  scale: number,
-  correctOption: string,
-  status: GradedQuestion["status"],
-  highlighted: boolean,
-) {
-  const pillFontSize = Math.round(14 * scale);
-  const isAmbiguous = status === "ambiguous";
-  const isBlank = status === "unanswered";
-
-  const pillLabel = isAmbiguous
-    ? `Ambiguous · Ans: ${correctOption}`
-    : isBlank
-      ? `Blank · Ans: ${correctOption}`
-      : `Ans: ${correctOption}`;
-
-  ctx.save();
-  ctx.font = `700 ${pillFontSize}px system-ui, -apple-system, sans-serif`;
-  const textWidth = ctx.measureText(pillLabel).width;
-
-  const iconSlot = Math.round(20 * scale);
-  const padX = Math.round(10 * scale);
-  const pillW = Math.ceil(padX * 2 + iconSlot + textWidth);
-  const pillH = Math.round(30 * scale);
-  const margin = Math.round(12 * scale);
-
-  const rightGap = anchorX < imgWidth * 0.72 ? 28 * scale : 10 * scale;
-  let pillX = anchorX + Math.round(rightGap);
-  if (pillX + pillW > imgWidth - margin) {
-    pillX = Math.max(margin, imgWidth - margin - pillW);
+  options: {
+    rightEdgeX: number;
+    targetXOnSheet: number;
+    centerY: number;
+    scale: number;
+    q: GradedQuestion;
+    highlighted: boolean;
+    showQuestionLabel: boolean;
+    drawLeaderLine: boolean;
   }
-  const pillY = Math.max(
-    margin,
-    Math.min(imgHeight - margin - pillH, centerY - pillH / 2),
-  );
+) {
+  const {
+    rightEdgeX,
+    targetXOnSheet,
+    centerY,
+    scale,
+    q,
+    highlighted,
+    showQuestionLabel,
+    drawLeaderLine,
+  } = options;
 
-  const borderColor = isAmbiguous ? "#d97706" : "#dc2626";
-  const fillColor = isAmbiguous
-    ? highlighted
+  const fontSize = Math.round(13 * scale);
+  const pillH = Math.round(26 * scale);
+  const padX = Math.round(8 * scale);
+  const iconSlot = Math.round(16 * scale);
+
+  const qPrefix = showQuestionLabel ? `Q${q.questionNumber} ` : "";
+
+  let labelText = "";
+  let borderColor = "#16a34a";
+  let fillColor = highlighted
+    ? "rgba(220, 252, 231, 0.98)"
+    : "rgba(236, 253, 245, 0.96)";
+  let textColor = "#15803d";
+
+  if (q.isCorrect) {
+    labelText = qPrefix.trim();
+  } else if (q.status === "ambiguous") {
+    labelText = `${qPrefix}Ans: ${q.correctOption}`;
+    borderColor = "#d97706";
+    fillColor = highlighted
       ? "rgba(254, 243, 199, 0.98)"
-      : "rgba(255, 251, 235, 0.95)"
-    : highlighted
+      : "rgba(255, 251, 235, 0.96)";
+    textColor = "#92400e";
+  } else if (q.status === "unanswered") {
+    labelText = `${qPrefix}Ans: ${q.correctOption}`;
+    borderColor = "#dc2626";
+    fillColor = highlighted
       ? "rgba(254, 226, 226, 0.98)"
-      : "rgba(254, 242, 242, 0.95)";
-  const textColor = isAmbiguous ? "#92400e" : "#991b1b";
+      : "rgba(254, 242, 242, 0.96)";
+    textColor = "#991b1b";
+  } else {
+    labelText = `${qPrefix}Ans: ${q.correctOption}`;
+    borderColor = "#dc2626";
+    fillColor = highlighted
+      ? "rgba(254, 226, 226, 0.98)"
+      : "rgba(254, 242, 242, 0.96)";
+    textColor = "#991b1b";
+  }
 
-  ctx.shadowColor = isAmbiguous
-    ? "rgba(217, 119, 6, 0.18)"
-    : "rgba(220, 38, 38, 0.18)";
-  ctx.shadowBlur = Math.round(8 * scale);
-  ctx.shadowOffsetY = Math.round(2 * scale);
+  ctx.save();
+  ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+  const textW = labelText ? ctx.measureText(labelText).width : 0;
+  const pillW = labelText
+    ? Math.ceil(padX * 2 + iconSlot + textW)
+    : Math.round(28 * scale);
+  const pillX = Math.max(Math.round(6 * scale), rightEdgeX - pillW);
+  const pillY = Math.round(centerY - pillH / 2);
 
-  // Unified paper-friendly frosted pill badge (no black circle)
-  drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(9 * scale));
+  // Subtle leader tick from gutter badge right toward the question number
+  if (drawLeaderLine && targetXOnSheet - rightEdgeX > 10 * scale) {
+    ctx.save();
+    ctx.strokeStyle = q.isCorrect
+      ? "rgba(22, 163, 74, 0.35)"
+      : q.status === "ambiguous"
+        ? "rgba(217, 119, 6, 0.4)"
+        : "rgba(220, 38, 38, 0.35)";
+    ctx.lineWidth = Math.max(1, Math.round(1.25 * scale));
+    ctx.setLineDash([3 * scale, 3 * scale]);
+    ctx.beginPath();
+    ctx.moveTo(rightEdgeX + Math.round(2 * scale), centerY);
+    ctx.lineTo(targetXOnSheet - Math.round(6 * scale), centerY);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.shadowColor = "rgba(15, 23, 42, 0.12)";
+  ctx.shadowBlur = Math.round(6 * scale);
+  ctx.shadowOffsetY = Math.round(1.5 * scale);
+
+  drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(8 * scale));
   ctx.fillStyle = fillColor;
   ctx.fill();
 
   ctx.shadowColor = "transparent";
   ctx.lineWidth = highlighted
-    ? Math.max(2, Math.round(2.5 * scale))
-    : Math.max(1.5, Math.round(1.6 * scale));
+    ? Math.max(2, Math.round(2.25 * scale))
+    : Math.max(1.25, Math.round(1.5 * scale));
   ctx.strokeStyle = borderColor;
   ctx.stroke();
 
-  // Left icon inside pill: ? for ambiguous, subtle dash for blank, crisp cross for wrong
-  const iconCx = pillX + padX + Math.round(6 * scale);
+  // Icon on left (or centered when checkmark-only)
+  const iconCx = labelText
+    ? pillX + padX + Math.round(5.5 * scale)
+    : pillX + pillW / 2;
   const iconCy = pillY + pillH / 2;
 
-  if (isAmbiguous) {
+  if (q.isCorrect) {
+    ctx.strokeStyle = "#15803d";
+    ctx.lineWidth = Math.max(2.2, Math.round(2.8 * scale));
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(iconCx - 5.5 * scale, iconCy + 0.5 * scale);
+    ctx.lineTo(iconCx - 1.5 * scale, iconCy + 4.8 * scale);
+    ctx.lineTo(iconCx + 6.5 * scale, iconCy - 4.5 * scale);
+    ctx.stroke();
+  } else if (q.status === "ambiguous") {
     ctx.fillStyle = borderColor;
-    ctx.font = `800 ${Math.round(15 * scale)}px system-ui, -apple-system, sans-serif`;
+    ctx.font = `800 ${Math.round(14 * scale)}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText("?", iconCx, iconCy + 0.5 * scale);
     ctx.textAlign = "left";
   } else {
-    const arm = Math.round(4.5 * scale);
+    const arm = Math.round(4 * scale);
     ctx.strokeStyle = borderColor;
-    ctx.lineWidth = Math.max(2, Math.round(2.5 * scale));
+    ctx.lineWidth = Math.max(1.8, Math.round(2.2 * scale));
     ctx.lineCap = "round";
     ctx.beginPath();
-    if (isBlank) {
+    if (q.status === "unanswered") {
       ctx.moveTo(iconCx - arm, iconCy);
       ctx.lineTo(iconCx + arm, iconCy);
     } else {
@@ -271,10 +265,13 @@ function drawWrongAnnotation(
     ctx.stroke();
   }
 
-  ctx.fillStyle = textColor;
-  ctx.font = `700 ${pillFontSize}px system-ui, -apple-system, sans-serif`;
-  ctx.textBaseline = "middle";
-  ctx.fillText(pillLabel, pillX + padX + iconSlot, iconCy + 0.5 * scale);
+  if (labelText) {
+    ctx.fillStyle = textColor;
+    ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+    ctx.textBaseline = "middle";
+    ctx.fillText(labelText, pillX + padX + iconSlot, iconCy + 0.5 * scale);
+  }
+
   ctx.restore();
 }
 
@@ -289,7 +286,7 @@ export const AnnotatedSheetCanvas = forwardRef<
     activeQuestionNumber,
     onInspectAnnotated,
   },
-  ref,
+  ref
 ) {
   const canvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -301,11 +298,10 @@ export const AnnotatedSheetCanvas = forwardRef<
     }
   }, [studentImages.length, currentPage]);
 
-  // Jump automatically to the page containing the selected question
   useEffect(() => {
     if (activeQuestionNumber == null) return;
     const target = questions.find(
-      (q) => q.questionNumber === activeQuestionNumber,
+      (q) => q.questionNumber === activeQuestionNumber
     );
     if (
       target &&
@@ -331,11 +327,11 @@ export const AnnotatedSheetCanvas = forwardRef<
                 el.onerror = () =>
                   reject(
                     new Error(
-                      `Failed to load student sheet page ${pageIndex + 1}.`,
-                    ),
+                      `Failed to load student sheet page ${pageIndex + 1}.`
+                    )
                   );
                 el.src = src;
-              },
+              }
             );
 
             if (cancelled) return;
@@ -344,19 +340,35 @@ export const AnnotatedSheetCanvas = forwardRef<
 
             const w = img.naturalWidth || img.width;
             const h = img.naturalHeight || img.height;
-            canvas.width = w;
+            const scale = Math.max(0.65, w / 1100);
+            const leftGutter = Math.round(126 * scale);
+            const totalW = w + leftGutter;
+
+            canvas.width = totalW;
             canvas.height = h;
 
             const ctx = canvas.getContext("2d");
             if (!ctx) return;
 
-            ctx.clearRect(0, 0, w, h);
-            ctx.drawImage(img, 0, 0, w, h);
+            ctx.clearRect(0, 0, totalW, h);
 
-            const scale = Math.max(0.65, w / 1100);
+            // Clean light grading margin on the left in front of every question
+            ctx.fillStyle = "#f8fafc";
+            ctx.fillRect(0, 0, leftGutter, h);
+
+            // Draw original student image to the right of the grading gutter
+            ctx.drawImage(img, leftGutter, 0, w, h);
+
+            // Subtle vertical divider separating grading margin from student sheet
+            ctx.strokeStyle = "#e2e8f0";
+            ctx.lineWidth = Math.max(1, Math.round(1.5 * scale));
+            ctx.beginPath();
+            ctx.moveTo(leftGutter, 0);
+            ctx.lineTo(leftGutter, h);
+            ctx.stroke();
 
             if (pageIndex === 0) {
-              drawScoreStamp(ctx, w, summary);
+              drawScoreStamp(ctx, totalW, scale, summary);
             }
 
             const pageQuestions = questions
@@ -365,15 +377,13 @@ export const AnnotatedSheetCanvas = forwardRef<
               .sort((a, b) => {
                 const ay = (a.box_2d[0] + a.box_2d[2]) / 2;
                 const by = (b.box_2d[0] + b.box_2d[2]) / 2;
-                return ay !== by
-                  ? ay - by
-                  : a.questionNumber - b.questionNumber;
+                return ay !== by ? ay - by : a.questionNumber - b.questionNumber;
               });
 
-            const placedBadges: Array<{ x: number; y: number }> = [];
-            const minVerticalGap = Math.round(32 * scale);
-            const sameColumnThreshold = Math.round(180 * scale);
-            const margin = Math.round(18 * scale);
+            const placedLeftColumnY: number[] = [];
+            const placedRightColumnY: number[] = [];
+            const minVerticalGap = Math.round(30 * scale);
+            const marginY = Math.round(18 * scale);
 
             for (const q of pageQuestions) {
               const [ymin, xmin, ymax, xmax] = q.box_2d;
@@ -382,20 +392,20 @@ export const AnnotatedSheetCanvas = forwardRef<
               const pxXmin = (xmin / 1000) * w;
               const pxXmax = (xmax / 1000) * w;
 
-              const isOption1 =
-                q.selectedOption === "A" || q.selectedOption === "1";
-              let centerY =
-                (pxYmin + pxYmax) / 2 + (isOption1 ? 10 * scale : 0);
-              for (const prev of placedBadges) {
-                if (
-                  Math.abs(prev.x - pxXmax) < sameColumnThreshold &&
-                  Math.abs(centerY - prev.y) < minVerticalGap
-                ) {
-                  centerY = prev.y + minVerticalGap;
+              // Right-half column for 2-column sheets vs standard left-aligned single column
+              const isRightColumn = pxXmin >= w * 0.45;
+              const placedList = isRightColumn
+                ? placedRightColumnY
+                : placedLeftColumnY;
+
+              let centerY = (pxYmin + pxYmax) / 2;
+              for (const prevY of placedList) {
+                if (Math.abs(centerY - prevY) < minVerticalGap) {
+                  centerY = prevY + minVerticalGap;
                 }
               }
-              centerY = Math.max(margin, Math.min(h - margin, centerY));
-              placedBadges.push({ x: pxXmax, y: centerY });
+              centerY = Math.max(marginY, Math.min(h - marginY, centerY));
+              placedList.push(centerY);
 
               const isHighlighted = activeQuestionNumber === q.questionNumber;
 
@@ -406,49 +416,40 @@ export const AnnotatedSheetCanvas = forwardRef<
                   : q.status === "ambiguous"
                     ? "#d97706"
                     : "#dc2626";
-                ctx.lineWidth = Math.max(2, Math.round(3 * scale));
+                ctx.lineWidth = Math.max(2, Math.round(2.5 * scale));
                 ctx.setLineDash([6 * scale, 4 * scale]);
                 ctx.strokeRect(
-                  Math.max(4, pxXmin - 6 * scale),
-                  Math.max(4, pxYmin - 6 * scale),
-                  Math.max(24, pxXmax - pxXmin + 12 * scale),
-                  Math.max(24, pxYmax - pxYmin + 12 * scale),
+                  leftGutter + Math.max(2, pxXmin - 4 * scale),
+                  Math.max(4, pxYmin - 4 * scale),
+                  Math.max(24, pxXmax - pxXmin + 8 * scale),
+                  Math.max(18, pxYmax - pxYmin + 8 * scale)
                 );
                 ctx.restore();
               }
 
-              if (q.isCorrect) {
-                drawCheckMarkAnnotation(
-                  ctx,
-                  pxXmax,
-                  centerY,
-                  w,
-                  h,
-                  scale,
-                  isHighlighted,
-                );
-              } else {
-                drawWrongAnnotation(
-                  ctx,
-                  pxXmax,
-                  centerY,
-                  w,
-                  h,
-                  scale,
-                  q.correctOption,
-                  q.status,
-                  isHighlighted,
-                );
-              }
+              const gutterRightEdge = isRightColumn
+                ? leftGutter + pxXmin - Math.round(8 * scale)
+                : leftGutter - Math.round(10 * scale);
+
+              drawGutterBadge(ctx, {
+                rightEdgeX: gutterRightEdge,
+                targetXOnSheet: leftGutter + pxXmin,
+                centerY,
+                scale,
+                q,
+                highlighted: isHighlighted,
+                showQuestionLabel: !q.anchored,
+                drawLeaderLine: !isRightColumn && Boolean(q.anchored),
+              });
             }
-          }),
+          })
         );
       } catch (err) {
         if (!cancelled) {
           setRenderError(
             err instanceof Error
               ? err.message
-              : "Failed to render annotated canvas.",
+              : "Failed to render annotated canvas."
           );
         }
       }
@@ -466,7 +467,7 @@ export const AnnotatedSheetCanvas = forwardRef<
       exportPng: () => {
         const canvases = canvasRefs.current.filter(
           (c): c is HTMLCanvasElement =>
-            c !== null && c.width > 0 && c.height > 0,
+            c !== null && c.width > 0 && c.height > 0
         );
         if (canvases.length === 0) return;
 
@@ -504,7 +505,7 @@ export const AnnotatedSheetCanvas = forwardRef<
       exportPdf: () => {
         const canvases = canvasRefs.current.filter(
           (c): c is HTMLCanvasElement =>
-            c !== null && c.width > 0 && c.height > 0,
+            c !== null && c.width > 0 && c.height > 0
         );
         if (canvases.length === 0) return;
 
@@ -529,11 +530,11 @@ export const AnnotatedSheetCanvas = forwardRef<
         });
 
         doc.save(
-          `snapgrade-graded-${summary.totalScore}-of-${summary.maxScore}.pdf`,
+          `snapgrade-graded-${summary.totalScore}-of-${summary.maxScore}.pdf`
         );
       },
     }),
-    [summary.maxScore, summary.totalScore],
+    [summary.maxScore, summary.totalScore]
   );
 
   const handleOpenFullscreen = (pageIndex: number) => {
@@ -560,7 +561,6 @@ export const AnnotatedSheetCanvas = forwardRef<
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Multi-page Pager Toolbar */}
       {studentImages.length > 1 && (
         <div className="flex items-center justify-between gap-2 rounded-lg border border-[#1a1a1a] bg-[#101010] px-2 py-1.5">
           <Button
@@ -591,13 +591,12 @@ export const AnnotatedSheetCanvas = forwardRef<
         </div>
       )}
 
-      {/* Keep all page canvases mounted for instant switching & full export */}
       {studentImages.map((_, pageIndex) => (
         <div
           key={pageIndex}
           className={cn(
             "relative overflow-hidden rounded-lg border border-[#1a1a1a] bg-black",
-            pageIndex !== safePage && "hidden",
+            pageIndex !== safePage && "hidden"
           )}
         >
           <button

@@ -1,7 +1,7 @@
 "use client";
 
-const MAX_IMAGE_DIMENSION = 1600;
-const JPEG_QUALITY = 0.86;
+const MAX_IMAGE_DIMENSION = 2000;
+const JPEG_QUALITY = 0.9;
 const MAX_PDF_PAGES = 10;
 
 async function fileImageToDataUrl(file: File): Promise<string> {
