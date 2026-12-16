@@ -514,6 +514,7 @@ async function callOpenAiCompatibleStructured<T>(params: {
   zodSchema: z.ZodType<T>;
   maxCompletionTokens: number;
   useMaxTokensField?: boolean;
+  responseFormatMode?: "json_schema" | "json_object";
 }): Promise<{ data: T; modelUsed: string }> {
   const {
     providerLabel,
@@ -525,22 +526,24 @@ async function callOpenAiCompatibleStructured<T>(params: {
     zodSchema,
     maxCompletionTokens,
     useMaxTokensField = false,
+    responseFormatMode = "json_schema",
   } = params;
 
   let lastError: unknown;
   for (const model of models) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const supportsReasoning = model.toLowerCase().includes("qwen");
+      const t0 = Date.now();
       try {
         const requestBody: Record<string, unknown> = {
           model,
           temperature: 0,
           seed: 42,
           messages: [{ role: "user", content }],
-          response_format: {
-            type: "json_schema",
-            json_schema: jsonSchema,
-          },
+          response_format:
+            responseFormatMode === "json_schema"
+              ? { type: "json_schema", json_schema: jsonSchema }
+              : { type: "json_object" },
         };
 
         if (useMaxTokensField) {
@@ -627,6 +630,9 @@ async function callOpenAiCompatibleStructured<T>(params: {
               `Invalid JSON structure from ${model}: ${validated.error.issues[0]?.message ?? "schema mismatch"}`
             );
           }
+          console.log(
+            `[SnapGrade] ${providerLabel} (${model}) responded in ${Date.now() - t0}ms`
+          );
           return { data: validated.data, modelUsed: model };
         } catch (parseErr) {
           if (isTruncated) {
@@ -639,7 +645,7 @@ async function callOpenAiCompatibleStructured<T>(params: {
       } catch (err) {
         lastError = err;
         console.error(
-          `[SnapGrade] ${providerLabel} ${model} attempt ${attempt + 1} failed:`,
+          `[SnapGrade] ${providerLabel} ${model} attempt ${attempt + 1} failed (${Date.now() - t0}ms):`,
           err
         );
         if (!isRetryableModelError(err)) {
@@ -710,7 +716,11 @@ async function extractWithGemini(
   responses: StudentResponse[];
   modelUsed: string;
 }> {
-  const teacherResult = await callGeminiStructured(
+  const hasKnownQuestions =
+    Boolean(expectedQuestions) && expectedQuestions!.length > 0;
+
+  // Run Teacher and Student calls in parallel when expectedQuestions is already known from OCR
+  const teacherPromise = callGeminiStructured(
     apiKey,
     [
       { text: buildTeacherPrompt(expectedQuestions, teacherOcrHints) },
@@ -720,23 +730,49 @@ async function extractWithGemini(
     TeacherExtractionSchema
   );
 
-  let answers = teacherResult.data.answers;
+  let answers: TeacherAnswer[];
+  let studentResult: {
+    data: { responses: StudentResponse[] };
+    modelUsed: string;
+  };
 
-  if (expectedQuestions && expectedQuestions.length > 0) {
-    const seen = new Set(answers.map((a) => a.questionNumber));
-    const missing = expectedQuestions.filter((n) => !seen.has(n));
-    if (missing.length > 0) {
-      const repair = await callGeminiStructured(
+  if (hasKnownQuestions) {
+    const sortedExpected = Array.from(new Set(expectedQuestions!)).sort(
+      (a, b) => a - b
+    );
+    const [teacherRes, studentRes] = await Promise.all([
+      teacherPromise,
+      callGeminiStructured(
         apiKey,
         [
-          { text: buildTeacherPrompt(missing, teacherOcrHints) },
-          ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
+          { text: buildStudentPrompt(sortedExpected, "box2d", ocrHints) },
+          ...buildGeminiParts(studentImages, "Student Answer Sheet"),
         ],
-        geminiTeacherSchema,
-        TeacherExtractionSchema
-      );
-      answers = mergeTeacherAnswers(answers, repair.data.answers);
+        geminiStudentSchema,
+        StudentExtractionSchema
+      ),
+    ]);
+    answers = teacherRes.data.answers;
+    studentResult = studentRes;
+  } else {
+    const teacherRes = await teacherPromise;
+    answers = teacherRes.data.answers;
+    if (answers.length === 0) {
+      throw new Error("NO_TEACHER_ANSWERS");
     }
+    const expectedNumbers = Array.from(
+      new Set(answers.map((a) => a.questionNumber))
+    ).sort((a, b) => a - b);
+
+    studentResult = await callGeminiStructured(
+      apiKey,
+      [
+        { text: buildStudentPrompt(expectedNumbers, "box2d", ocrHints) },
+        ...buildGeminiParts(studentImages, "Student Answer Sheet"),
+      ],
+      geminiStudentSchema,
+      StudentExtractionSchema
+    );
   }
 
   if (answers.length === 0) {
@@ -747,30 +783,46 @@ async function extractWithGemini(
     new Set(answers.map((a) => a.questionNumber))
   ).sort((a, b) => a - b);
 
-  const studentResult = await callGeminiStructured(
-    apiKey,
-    [
-      { text: buildStudentPrompt(expectedNumbers, "box2d", ocrHints) },
-      ...buildGeminiParts(studentImages, "Student Answer Sheet"),
-    ],
-    geminiStudentSchema,
-    StudentExtractionSchema
-  );
-
   let responses = studentResult.data.responses;
+
+  // Run any missing teacher and student repairs in parallel
+  const seenTeacher = new Set(answers.map((a) => a.questionNumber));
+  const missingTeacher = (expectedQuestions ?? []).filter(
+    (n) => !seenTeacher.has(n)
+  );
   const seenStudent = new Set(responses.map((r) => r.questionNumber));
   const missingStudent = expectedNumbers.filter((n) => !seenStudent.has(n));
-  if (missingStudent.length > 0) {
-    const repairStudent = await callGeminiStructured(
-      apiKey,
-      [
-        { text: buildStudentPrompt(missingStudent, "box2d", ocrHints) },
-        ...buildGeminiParts(studentImages, "Student Answer Sheet"),
-      ],
-      geminiStudentSchema,
-      StudentExtractionSchema
-    );
-    responses = mergeStudentResponses(responses, repairStudent.data.responses);
+
+  const [teacherRepair, studentRepair] = await Promise.all([
+    missingTeacher.length > 0
+      ? callGeminiStructured(
+        apiKey,
+        [
+          { text: buildTeacherPrompt(missingTeacher, teacherOcrHints) },
+          ...buildGeminiParts(teacherImages, "Teacher Answer Key"),
+        ],
+        geminiTeacherSchema,
+        TeacherExtractionSchema
+      )
+      : Promise.resolve(null),
+    missingStudent.length > 0
+      ? callGeminiStructured(
+        apiKey,
+        [
+          { text: buildStudentPrompt(missingStudent, "box2d", ocrHints) },
+          ...buildGeminiParts(studentImages, "Student Answer Sheet"),
+        ],
+        geminiStudentSchema,
+        StudentExtractionSchema
+      )
+      : Promise.resolve(null),
+  ]);
+
+  if (teacherRepair) {
+    answers = mergeTeacherAnswers(answers, teacherRepair.data.answers);
+  }
+  if (studentRepair) {
+    responses = mergeStudentResponses(responses, studentRepair.data.responses);
   }
 
   return {
@@ -787,6 +839,8 @@ async function extractWithOpenAiVisionProvider(params: {
   models: string[];
   maxImagesPerRequest: number;
   useMaxTokensField?: boolean;
+  responseFormatMode?: "json_schema" | "json_object";
+  runTeacherAndStudentInParallel?: boolean;
   teacherImages: string[];
   studentImages: string[];
   hasOcrAnchors: boolean;
@@ -805,6 +859,8 @@ async function extractWithOpenAiVisionProvider(params: {
     models,
     maxImagesPerRequest,
     useMaxTokensField = false,
+    responseFormatMode = "json_schema",
+    runTeacherAndStudentInParallel = false,
     teacherImages,
     studentImages,
     hasOcrAnchors,
@@ -813,295 +869,358 @@ async function extractWithOpenAiVisionProvider(params: {
     ocrHints,
   } = params;
 
-  const teacherBatches = chunkArray(teacherImages, maxImagesPerRequest);
-  let allTeacherAnswers: TeacherAnswer[] = [];
-  let modelUsed = "";
-
-  const perTeacherBatchMax = expectedQuestions?.length
-    ? Math.min(
-      360,
-      Math.max(
-        180,
-        Math.ceil(expectedQuestions.length / teacherBatches.length) * 18 + 60
+  const extractTeacher = async (): Promise<{
+    answers: TeacherAnswer[];
+    modelUsed: string;
+  }> => {
+    const teacherBatches = chunkArray(teacherImages, maxImagesPerRequest);
+    const perTeacherBatchMax = expectedQuestions?.length
+      ? Math.min(
+        360,
+        Math.max(
+          180,
+          Math.ceil(expectedQuestions.length / teacherBatches.length) * 18 +
+          60
+        )
       )
-    )
-    : 320;
+      : 320;
 
-  for (let b = 0; b < teacherBatches.length; b++) {
-    const offset = b * maxImagesPerRequest;
-    const batchResult = await callOpenAiCompatibleStructured({
-      providerLabel,
-      endpointUrl,
-      apiKey,
-      models,
-      content: [
-        {
-          type: "text",
-          text: buildTeacherPrompt(
-            teacherBatches.length === 1 ? expectedQuestions : undefined,
-            teacherOcrHints
-          ),
-        },
-        ...buildOpenAiVisionParts(
-          teacherBatches[b],
-          "Teacher Answer Key",
-          offset
-        ),
-      ],
-      jsonSchema: groqTeacherJsonSchema,
-      zodSchema: TeacherExtractionSchema,
-      maxCompletionTokens: perTeacherBatchMax,
-      useMaxTokensField,
-    });
-    modelUsed = batchResult.modelUsed;
-    allTeacherAnswers = mergeTeacherAnswers(
-      allTeacherAnswers,
-      batchResult.data.answers
+    const batchResults = await Promise.all(
+      teacherBatches.map((batch, b) => {
+        const offset = b * maxImagesPerRequest;
+        return callOpenAiCompatibleStructured({
+          providerLabel,
+          endpointUrl,
+          apiKey,
+          models,
+          content: [
+            {
+              type: "text",
+              text: buildTeacherPrompt(
+                teacherBatches.length === 1 ? expectedQuestions : undefined,
+                teacherOcrHints
+              ),
+            },
+            ...buildOpenAiVisionParts(batch, "Teacher Answer Key", offset),
+          ],
+          jsonSchema: groqTeacherJsonSchema,
+          zodSchema: TeacherExtractionSchema,
+          maxCompletionTokens: perTeacherBatchMax,
+          useMaxTokensField,
+          responseFormatMode,
+        });
+      })
     );
-  }
 
-  if (expectedQuestions && expectedQuestions.length > 0) {
-    const seen = new Set(allTeacherAnswers.map((a) => a.questionNumber));
-    const missing = expectedQuestions.filter((n) => !seen.has(n));
-    if (missing.length > 0 && teacherBatches.length === 1) {
-      const repair = await callOpenAiCompatibleStructured({
-        providerLabel,
-        endpointUrl,
-        apiKey,
-        models,
-        content: [
-          { type: "text", text: buildTeacherPrompt(missing, teacherOcrHints) },
-          ...buildOpenAiVisionParts(
-            teacherBatches[0],
-            "Teacher Answer Key",
-            0
-          ),
-        ],
-        jsonSchema: groqTeacherJsonSchema,
-        zodSchema: TeacherExtractionSchema,
-        maxCompletionTokens: Math.min(240, missing.length * 20 + 60),
-        useMaxTokensField,
-      });
+    let allTeacherAnswers: TeacherAnswer[] = [];
+    let modelUsed = "";
+    for (const res of batchResults) {
+      modelUsed = res.modelUsed;
       allTeacherAnswers = mergeTeacherAnswers(
         allTeacherAnswers,
-        repair.data.answers
+        res.data.answers
       );
     }
+
+    if (expectedQuestions && expectedQuestions.length > 0) {
+      const seen = new Set(allTeacherAnswers.map((a) => a.questionNumber));
+      const missing = expectedQuestions.filter((n) => !seen.has(n));
+      if (missing.length > 0 && teacherBatches.length === 1) {
+        const repair = await callOpenAiCompatibleStructured({
+          providerLabel,
+          endpointUrl,
+          apiKey,
+          models,
+          content: [
+            {
+              type: "text",
+              text: buildTeacherPrompt(missing, teacherOcrHints),
+            },
+            ...buildOpenAiVisionParts(
+              teacherBatches[0],
+              "Teacher Answer Key",
+              0
+            ),
+          ],
+          jsonSchema: groqTeacherJsonSchema,
+          zodSchema: TeacherExtractionSchema,
+          maxCompletionTokens: Math.min(240, missing.length * 20 + 60),
+          useMaxTokensField,
+          responseFormatMode,
+        });
+        allTeacherAnswers = mergeTeacherAnswers(
+          allTeacherAnswers,
+          repair.data.answers
+        );
+      }
+    }
+
+    return { answers: allTeacherAnswers, modelUsed };
+  };
+
+  const extractStudent = async (
+    expectedNumbers: number[]
+  ): Promise<{ responses: StudentResponse[]; modelUsed: string }> => {
+    const studentBatches = chunkArray(studentImages, maxImagesPerRequest);
+    let allStudentResponses: StudentResponse[] = [];
+    let modelUsed = "";
+
+    const batchResults = await Promise.all(
+      studentBatches.map(async (batch, b) => {
+        const offset = b * maxImagesPerRequest;
+        if (hasOcrAnchors) {
+          const maxTokens = Math.min(
+            420,
+            Math.max(
+              220,
+              Math.ceil(expectedNumbers.length / studentBatches.length) * 22 +
+              60
+            )
+          );
+          const batchResult = await callOpenAiCompatibleStructured({
+            providerLabel,
+            endpointUrl,
+            apiKey,
+            models,
+            content: [
+              {
+                type: "text",
+                text: buildStudentPrompt(expectedNumbers, "none", ocrHints),
+              },
+              ...buildOpenAiVisionParts(
+                batch,
+                "Student Answer Sheet",
+                offset
+              ),
+            ],
+            jsonSchema: groqStudentNoCoordsJsonSchema,
+            zodSchema: GroqStudentNoCoordsSchema,
+            maxCompletionTokens: maxTokens,
+            useMaxTokensField,
+            responseFormatMode,
+          });
+
+          const mapped: StudentResponse[] = batchResult.data.responses.map(
+            (item) => {
+              const validPageIndex =
+                item.pageIndex >= offset &&
+                  item.pageIndex < offset + batch.length
+                  ? item.pageIndex
+                  : offset +
+                  Math.max(
+                    0,
+                    Math.min(batch.length - 1, item.pageIndex)
+                  );
+
+              return {
+                pageIndex: validPageIndex,
+                questionNumber: item.questionNumber,
+                selectedOption: item.selectedOption,
+                status: item.status,
+                box_2d: [0, 0, 0, 0],
+              };
+            }
+          );
+          return { responses: mapped, modelUsed: batchResult.modelUsed };
+        } else {
+          const maxTokens = Math.min(
+            620,
+            Math.max(
+              380,
+              Math.ceil(expectedNumbers.length / studentBatches.length) * 38 +
+              60
+            )
+          );
+          const batchResult = await callOpenAiCompatibleStructured({
+            providerLabel,
+            endpointUrl,
+            apiKey,
+            models,
+            content: [
+              {
+                type: "text",
+                text: buildStudentPrompt(expectedNumbers, "named", ocrHints),
+              },
+              ...buildOpenAiVisionParts(
+                batch,
+                "Student Answer Sheet",
+                offset
+              ),
+            ],
+            jsonSchema: groqStudentWithCoordsJsonSchema,
+            zodSchema: GroqStudentWithCoordsSchema,
+            maxCompletionTokens: maxTokens,
+            useMaxTokensField,
+            responseFormatMode,
+          });
+
+          const mapped: StudentResponse[] = batchResult.data.responses.map(
+            (item) => {
+              const validPageIndex =
+                item.pageIndex >= offset &&
+                  item.pageIndex < offset + batch.length
+                  ? item.pageIndex
+                  : offset +
+                  Math.max(
+                    0,
+                    Math.min(batch.length - 1, item.pageIndex)
+                  );
+
+              return {
+                pageIndex: validPageIndex,
+                questionNumber: item.questionNumber,
+                selectedOption: item.selectedOption,
+                status: item.status,
+                box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
+              };
+            }
+          );
+          return { responses: mapped, modelUsed: batchResult.modelUsed };
+        }
+      })
+    );
+
+    for (const res of batchResults) {
+      modelUsed = res.modelUsed;
+      allStudentResponses = mergeStudentResponses(
+        allStudentResponses,
+        res.responses
+      );
+    }
+
+    if (studentBatches.length === 1) {
+      const seenStudent = new Set(
+        allStudentResponses.map((r) => r.questionNumber)
+      );
+      const missingStudent = expectedNumbers.filter(
+        (n) => !seenStudent.has(n)
+      );
+      if (missingStudent.length > 0) {
+        if (hasOcrAnchors) {
+          const repair = await callOpenAiCompatibleStructured({
+            providerLabel,
+            endpointUrl,
+            apiKey,
+            models,
+            content: [
+              {
+                type: "text",
+                text: buildStudentPrompt(missingStudent, "none", ocrHints),
+              },
+              ...buildOpenAiVisionParts(
+                studentBatches[0],
+                "Student Answer Sheet",
+                0
+              ),
+            ],
+            jsonSchema: groqStudentNoCoordsJsonSchema,
+            zodSchema: GroqStudentNoCoordsSchema,
+            maxCompletionTokens: Math.min(260, missingStudent.length * 24 + 60),
+            useMaxTokensField,
+            responseFormatMode,
+          });
+          const mappedRepair: StudentResponse[] = repair.data.responses.map(
+            (item) => ({
+              pageIndex: Math.max(
+                0,
+                Math.min(studentBatches[0].length - 1, item.pageIndex)
+              ),
+              questionNumber: item.questionNumber,
+              selectedOption: item.selectedOption,
+              status: item.status,
+              box_2d: [0, 0, 0, 0],
+            })
+          );
+          allStudentResponses = mergeStudentResponses(
+            allStudentResponses,
+            mappedRepair
+          );
+        } else {
+          const repair = await callOpenAiCompatibleStructured({
+            providerLabel,
+            endpointUrl,
+            apiKey,
+            models,
+            content: [
+              {
+                type: "text",
+                text: buildStudentPrompt(missingStudent, "named", ocrHints),
+              },
+              ...buildOpenAiVisionParts(
+                studentBatches[0],
+                "Student Answer Sheet",
+                0
+              ),
+            ],
+            jsonSchema: groqStudentWithCoordsJsonSchema,
+            zodSchema: GroqStudentWithCoordsSchema,
+            maxCompletionTokens: Math.min(340, missingStudent.length * 40 + 60),
+            useMaxTokensField,
+            responseFormatMode,
+          });
+          const mappedRepair: StudentResponse[] = repair.data.responses.map(
+            (item) => ({
+              pageIndex: Math.max(
+                0,
+                Math.min(studentBatches[0].length - 1, item.pageIndex)
+              ),
+              questionNumber: item.questionNumber,
+              selectedOption: item.selectedOption,
+              status: item.status,
+              box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
+            })
+          );
+          allStudentResponses = mergeStudentResponses(
+            allStudentResponses,
+            mappedRepair
+          );
+        }
+      }
+    }
+
+    return { responses: allStudentResponses, modelUsed };
+  };
+
+  const canRunParallel =
+    runTeacherAndStudentInParallel &&
+    Boolean(expectedQuestions) &&
+    expectedQuestions!.length > 0;
+
+  if (canRunParallel) {
+    const sortedExpected = Array.from(new Set(expectedQuestions!)).sort(
+      (a, b) => a - b
+    );
+    const [teacherOut, studentOut] = await Promise.all([
+      extractTeacher(),
+      extractStudent(sortedExpected),
+    ]);
+
+    if (teacherOut.answers.length === 0) {
+      throw new Error("NO_TEACHER_ANSWERS");
+    }
+
+    return {
+      answers: teacherOut.answers,
+      responses: studentOut.responses,
+      modelUsed: studentOut.modelUsed || teacherOut.modelUsed,
+    };
   }
 
-  if (allTeacherAnswers.length === 0) {
+  const teacherOut = await extractTeacher();
+  if (teacherOut.answers.length === 0) {
     throw new Error("NO_TEACHER_ANSWERS");
   }
 
   const expectedNumbers = Array.from(
-    new Set(allTeacherAnswers.map((a) => a.questionNumber))
+    new Set(teacherOut.answers.map((a) => a.questionNumber))
   ).sort((a, b) => a - b);
 
-  const studentBatches = chunkArray(studentImages, maxImagesPerRequest);
-  let allStudentResponses: StudentResponse[] = [];
-
-  for (let b = 0; b < studentBatches.length; b++) {
-    const offset = b * maxImagesPerRequest;
-
-    if (hasOcrAnchors) {
-      const maxTokens = Math.min(
-        420,
-        Math.max(
-          220,
-          Math.ceil(expectedNumbers.length / studentBatches.length) * 22 + 60
-        )
-      );
-      const batchResult = await callOpenAiCompatibleStructured({
-        providerLabel,
-        endpointUrl,
-        apiKey,
-        models,
-        content: [
-          {
-            type: "text",
-            text: buildStudentPrompt(expectedNumbers, "none", ocrHints),
-          },
-          ...buildOpenAiVisionParts(
-            studentBatches[b],
-            "Student Answer Sheet",
-            offset
-          ),
-        ],
-        jsonSchema: groqStudentNoCoordsJsonSchema,
-        zodSchema: GroqStudentNoCoordsSchema,
-        maxCompletionTokens: maxTokens,
-        useMaxTokensField,
-      });
-      modelUsed = batchResult.modelUsed;
-
-      const mapped: StudentResponse[] = batchResult.data.responses.map(
-        (item) => {
-          const validPageIndex =
-            item.pageIndex >= offset &&
-              item.pageIndex < offset + studentBatches[b].length
-              ? item.pageIndex
-              : offset +
-              Math.max(
-                0,
-                Math.min(studentBatches[b].length - 1, item.pageIndex)
-              );
-
-          return {
-            pageIndex: validPageIndex,
-            questionNumber: item.questionNumber,
-            selectedOption: item.selectedOption,
-            status: item.status,
-            box_2d: [0, 0, 0, 0],
-          };
-        }
-      );
-      allStudentResponses = mergeStudentResponses(allStudentResponses, mapped);
-    } else {
-      const maxTokens = Math.min(
-        620,
-        Math.max(
-          380,
-          Math.ceil(expectedNumbers.length / studentBatches.length) * 38 + 60
-        )
-      );
-      const batchResult = await callOpenAiCompatibleStructured({
-        providerLabel,
-        endpointUrl,
-        apiKey,
-        models,
-        content: [
-          {
-            type: "text",
-            text: buildStudentPrompt(expectedNumbers, "named", ocrHints),
-          },
-          ...buildOpenAiVisionParts(
-            studentBatches[b],
-            "Student Answer Sheet",
-            offset
-          ),
-        ],
-        jsonSchema: groqStudentWithCoordsJsonSchema,
-        zodSchema: GroqStudentWithCoordsSchema,
-        maxCompletionTokens: maxTokens,
-        useMaxTokensField,
-      });
-      modelUsed = batchResult.modelUsed;
-
-      const mapped: StudentResponse[] = batchResult.data.responses.map(
-        (item) => {
-          const validPageIndex =
-            item.pageIndex >= offset &&
-              item.pageIndex < offset + studentBatches[b].length
-              ? item.pageIndex
-              : offset +
-              Math.max(
-                0,
-                Math.min(studentBatches[b].length - 1, item.pageIndex)
-              );
-
-          return {
-            pageIndex: validPageIndex,
-            questionNumber: item.questionNumber,
-            selectedOption: item.selectedOption,
-            status: item.status,
-            box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
-          };
-        }
-      );
-      allStudentResponses = mergeStudentResponses(allStudentResponses, mapped);
-    }
-  }
-
-  if (studentBatches.length === 1) {
-    const seenStudent = new Set(
-      allStudentResponses.map((r) => r.questionNumber)
-    );
-    const missingStudent = expectedNumbers.filter((n) => !seenStudent.has(n));
-    if (missingStudent.length > 0) {
-      if (hasOcrAnchors) {
-        const repair = await callOpenAiCompatibleStructured({
-          providerLabel,
-          endpointUrl,
-          apiKey,
-          models,
-          content: [
-            {
-              type: "text",
-              text: buildStudentPrompt(missingStudent, "none", ocrHints),
-            },
-            ...buildOpenAiVisionParts(
-              studentBatches[0],
-              "Student Answer Sheet",
-              0
-            ),
-          ],
-          jsonSchema: groqStudentNoCoordsJsonSchema,
-          zodSchema: GroqStudentNoCoordsSchema,
-          maxCompletionTokens: Math.min(260, missingStudent.length * 24 + 60),
-          useMaxTokensField,
-        });
-        const mappedRepair: StudentResponse[] = repair.data.responses.map(
-          (item) => ({
-            pageIndex: Math.max(
-              0,
-              Math.min(studentBatches[0].length - 1, item.pageIndex)
-            ),
-            questionNumber: item.questionNumber,
-            selectedOption: item.selectedOption,
-            status: item.status,
-            box_2d: [0, 0, 0, 0],
-          })
-        );
-        allStudentResponses = mergeStudentResponses(
-          allStudentResponses,
-          mappedRepair
-        );
-      } else {
-        const repair = await callOpenAiCompatibleStructured({
-          providerLabel,
-          endpointUrl,
-          apiKey,
-          models,
-          content: [
-            {
-              type: "text",
-              text: buildStudentPrompt(missingStudent, "named", ocrHints),
-            },
-            ...buildOpenAiVisionParts(
-              studentBatches[0],
-              "Student Answer Sheet",
-              0
-            ),
-          ],
-          jsonSchema: groqStudentWithCoordsJsonSchema,
-          zodSchema: GroqStudentWithCoordsSchema,
-          maxCompletionTokens: Math.min(340, missingStudent.length * 40 + 60),
-          useMaxTokensField,
-        });
-        const mappedRepair: StudentResponse[] = repair.data.responses.map(
-          (item) => ({
-            pageIndex: Math.max(
-              0,
-              Math.min(studentBatches[0].length - 1, item.pageIndex)
-            ),
-            questionNumber: item.questionNumber,
-            selectedOption: item.selectedOption,
-            status: item.status,
-            box_2d: [item.ymin, item.xmin, item.ymax, item.xmax],
-          })
-        );
-        allStudentResponses = mergeStudentResponses(
-          allStudentResponses,
-          mappedRepair
-        );
-      }
-    }
-  }
+  const studentOut = await extractStudent(expectedNumbers);
 
   return {
-    answers: allTeacherAnswers,
-    responses: allStudentResponses,
-    modelUsed,
+    answers: teacherOut.answers,
+    responses: studentOut.responses,
+    modelUsed: studentOut.modelUsed || teacherOut.modelUsed,
   };
 }
 
@@ -1199,6 +1318,7 @@ function getErrorStatusAndMessage(
 }
 
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   const provider = resolveProvider();
 
   try {
@@ -1264,6 +1384,9 @@ export async function POST(request: Request) {
         apiKey: groqKey,
         models: groqModels,
         maxImagesPerRequest: GROQ_MAX_IMAGES_PER_REQUEST,
+        responseFormatMode: "json_schema",
+        // Keep sequential for Groq to avoid doubling ITPM in a single burst
+        runTeacherAndStudentInParallel: true,
         teacherImages,
         studentImages,
         hasOcrAnchors: Boolean(hasOcrAnchors),
@@ -1300,6 +1423,10 @@ export async function POST(request: Request) {
         models: cfModels,
         maxImagesPerRequest: CLOUDFLARE_MAX_IMAGES_PER_REQUEST,
         useMaxTokensField: true,
+        // Skip json_schema 400 retry round-trip on Cloudflare; Zod validates output
+        responseFormatMode: "json_object",
+        // Cloudflare has 300 RPM, so Teacher & Student run simultaneously
+        runTeacherAndStudentInParallel: true,
         teacherImages,
         studentImages,
         hasOcrAnchors: Boolean(hasOcrAnchors),
@@ -1336,8 +1463,13 @@ export async function POST(request: Request) {
       studentImages.length
     );
 
+    const latencyMs = Date.now() - startedAt;
+    console.log(
+      `[SnapGrade] Total grading completed via ${provider} (${modelUsed}) in ${latencyMs}ms`
+    );
+
     return NextResponse.json(
-      { ...gradedPayload, providerUsed: provider, modelUsed },
+      { ...gradedPayload, providerUsed: provider, modelUsed, latencyMs },
       { status: 200 }
     );
   } catch (error) {
